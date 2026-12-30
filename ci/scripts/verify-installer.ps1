@@ -32,6 +32,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Run #13: relative LogPath meant the Inno /LOG landed in the process
+# CWD and never reached the logs artifact. Resolve to absolute and
+# create the parent folder up front; Inno log lives beside it.
+if (-not [System.IO.Path]::IsPathRooted($LogPath)) {
+    $LogPath = Join-Path (Get-Location).Path $LogPath
+}
+$logParent = Split-Path $LogPath -Parent
+if ($logParent -and -not (Test-Path $logParent)) {
+    New-Item -ItemType Directory -Path $logParent -Force | Out-Null
+}
+
 if ($InstallDir -eq "") {
     $tempRoot = $env:RUNNER_TEMP
     if (-not $tempRoot) { $tempRoot = $env:TEMP }
@@ -83,28 +94,68 @@ function Invoke-WithTimeout {
 
 function Invoke-SilentInstall {
     param([string]$Exe, [string]$Label)
-    $logDir = Split-Path $LogPath -Parent
-    $innoLog = if ($logDir) { Join-Path $logDir "inno-$Label.log" } else { "inno-$Label.log" }
-    # /TASKS= (empty) deselects optional tasks such as desktop icon and
-    # any post-install launch task; /CLOSEAPPLICATIONS avoids a hidden
-    # "files in use" prompt on upgrade.
+    $innoLog = Join-Path (Split-Path $LogPath -Parent) "inno-$Label.log"
+    # /CLOSEAPPLICATIONS avoids a hidden "files in use" prompt on
+    # upgrade.
     # Run #11: silent install hung the full 600 s timeout, nothing
     # installed (pass=1 fail=5). Likely cause: CPack InnoSetup defaults
     # to PrivilegesRequired=admin, so setup waits on a UAC/privileges
-    # prompt that /SUPPRESSMSGBOXES does not suppress. /CURRENTUSER
-    # forces per-user mode (also what Andre gets: per-user install, no
-    # admin). Rebrand also sets PrivilegesRequired=lowest in CPack.
-    $args = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-              "/CURRENTUSER",
-              "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/TASKS=",
+    # prompt that /SUPPRESSMSGBOXES does not suppress. Rebrand sets
+    # PrivilegesRequired=lowest in CPack (per-user, no admin - also
+    # what Andre gets on his PC).
+    # Run #13: still hung 300 s with lowest+/CURRENTUSER, nothing
+    # installed, inno log lost (relative /LOG). Suspects assessed:
+    # - language dialog: upstream 15 languages; rebrand ships English
+    #   only + ShowLanguageDialog=no. Inno /LANG takes the [Languages]
+    #   Name, i.e. "english", NOT "en" - an unknown /LANG can stop
+    #   setup on an error dialog /SUPPRESSMSGBOXES does not cover.
+    # - /CURRENTUSER is only valid when PrivilegesRequiredOverrides-
+    #   Allowed includes commandline; with PrivilegesRequired=lowest
+    #   the install is per-user anyway, so drop it (invalid-param
+    #   dialog risk, zero benefit).
+    # - /TASKS= (empty value): parsing is not documented; drop it.
+    #   Optional tasks (desktop icon) are warn-only checks, and the
+    #   CPack [Run] launch entry is skipifsilent.
+    # - license page / welcome prompt: /VERYSILENT + /SP- cover them.
+    # - pre-created empty folder: Inno handles it; kept on purpose.
+    $args = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-",
+              "/LANG=english",
+              "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS",
               "/DIR=`"$InstallDir`"", "/LOG=`"$innoLog`"")
     Log "Installing ($Label): $Exe $($args -join ' ')"
     $code = Invoke-WithTimeout -Exe $Exe -ArgList $args -Label "installer ($Label)" -TimeoutSec 300
     Log "Installer ($Label) exit code: $code; Inno log: $innoLog"
     if (Test-Path $innoLog) {
-        Log "--- Inno log tail ($Label) ---"
-        Get-Content $innoLog -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Log $_ }
+        Log "--- Inno log tail ($Label, $innoLog) ---"
+        Get-Content $innoLog -Tail 80 -ErrorAction SilentlyContinue | ForEach-Object { Log $_ }
         Log "--- end Inno log tail ---"
+    } else {
+        Log "WARN: Inno log NOT found at $innoLog - setup may have died before logging."
+        # Fallback hunt (run #13 lost the log entirely): copy any
+        # inno-*.log under workspace/temp next to our log for upload.
+        foreach ($root in @((Get-Location).Path, $env:RUNNER_TEMP, $env:TEMP)) {
+            if (-not $root -or -not (Test-Path $root)) { continue }
+            Get-ChildItem -Path $root -Filter "inno-*.log" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                    Log "Found stray Inno log: $($_.FullName) ($($_.Length) bytes)"
+                    Copy-Item $_.FullName (Join-Path (Split-Path $LogPath -Parent) ("stray-" + $_.Name)) -Force -ErrorAction SilentlyContinue
+                    Get-Content $_.FullName -Tail 80 -ErrorAction SilentlyContinue | ForEach-Object { Log $_ }
+                }
+        }
+    }
+    if ($code -ne 0) {
+        # Evidence for the next diagnosis round: what (if anything)
+        # landed in the install dir, and any setup/app processes left.
+        if (Test-Path $InstallDir) {
+            $items = @(Get-ChildItem -Path $InstallDir -Recurse -ErrorAction SilentlyContinue)
+            Log "InstallDir contents after failed install: $($items.Count) item(s)"
+            $items | Select-Object -First 30 | ForEach-Object { Log "  $($_.FullName)" }
+        } else {
+            Log "InstallDir does not exist after failed install: $InstallDir"
+        }
+        Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessName -match "stena|zrythm|setup|unins" } |
+            ForEach-Object { Log "Leftover process: $($_.ProcessName) ($($_.Id))" }
     }
     return $code
 }
