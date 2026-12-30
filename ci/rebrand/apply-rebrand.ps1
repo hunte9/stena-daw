@@ -347,8 +347,31 @@ Invoke-ReplaceRule -Id 'innosetup-privileges-lowest' -Required $true `
     -Description 'CPACK_INNOSETUP_SETUP_PrivilegesRequired "lowest" (per-user, no UAC hang)' `
     -Files @($cmakeLists) `
     -Pattern '(?m)^(set\(CPACK_INNOSETUP_USE_MODERN_WIZARD ON\)\r?\n)(?!set\(CPACK_INNOSETUP_SETUP_PrivilegesRequired)' `
-    -Replacement ('$1' + 'set(CPACK_INNOSETUP_SETUP_PrivilegesRequired "lowest")' + "`n" + 'set(CPACK_INNOSETUP_SETUP_PrivilegesRequiredOverridesAllowed "dialog")' + "`n") `
+    -Replacement ('$1' + 'set(CPACK_INNOSETUP_SETUP_PrivilegesRequired "lowest")' + "`n" + 'set(CPACK_INNOSETUP_SETUP_ShowLanguageDialog "no")' + "`n") `
     -AlreadyPattern 'CPACK_INNOSETUP_SETUP_PrivilegesRequired\s+"lowest"'
+# Run #13: silent install still hung 300 s with nothing installed
+# (pass=1 fail=5) even with PrivilegesRequired=lowest + /CURRENTUSER.
+# Upstream ships 15 Inno languages; with multiple languages Inno can
+# stop on the language-selection dialog before installing, which
+# /VERYSILENT + /SUPPRESSMSGBOXES do not reliably suppress. Ship
+# English only (Andre's apps are English) + ShowLanguageDialog=no.
+Invoke-ReplaceRule -Id 'innosetup-english-only' -Required $true `
+    -Description 'CPACK_INNOSETUP_LANGUAGES -> "english" only (no language dialog hang)' `
+    -Files @($cmakeLists) `
+    -Pattern 'set\(CPACK_INNOSETUP_LANGUAGES "[^"]*"\)' `
+    -Replacement 'set(CPACK_INNOSETUP_LANGUAGES "english")' `
+    -AlreadyPattern 'set\(CPACK_INNOSETUP_LANGUAGES "english"\)'
+# ShowLanguageDialog=no is also inserted by the privileges rule, but
+# only when that rule fires; on an already-privileges-patched tree its
+# AlreadyPattern would skip the insertion. Separate idempotent rule so
+# the language dialog is off regardless of rule order/history.
+# UsePreviousLanguage=no: never resurrect a stored language choice.
+Invoke-ReplaceRule -Id 'innosetup-no-language-dialog' -Required $true `
+    -Description 'CPACK_INNOSETUP_SETUP_ShowLanguageDialog "no" + UsePreviousLanguage "no"' `
+    -Files @($cmakeLists) `
+    -Pattern '(?m)^(set\(CPACK_INNOSETUP_SETUP_PrivilegesRequired "lowest"\)\r?\n)(?!set\(CPACK_INNOSETUP_SETUP_UsePreviousLanguage)' `
+    -Replacement ('$1' + 'set(CPACK_INNOSETUP_SETUP_UsePreviousLanguage "no")' + "`n") `
+    -AlreadyPattern 'CPACK_INNOSETUP_SETUP_UsePreviousLanguage\s+"no"'
 
 # 4. About credit: inserted manually (blind QML insertion is fragile);
 #    here we only verify both fragments exist somewhere in src/.
