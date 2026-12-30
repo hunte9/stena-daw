@@ -78,9 +78,28 @@ function Invoke-WithTimeout {
     # a hidden prompt). Never wait unbounded: kill after the timeout and
     # report exit code -999 so the check fails fast with a clear log.
     param([string]$Exe, [string[]]$ArgList, [string]$Label, [int]$TimeoutSec = 600)
-    $proc = Start-Process -FilePath $Exe -ArgumentList $ArgList -PassThru
+    # Run #16: Start-Process joins -ArgumentList with spaces and does
+    # not reliably quote elements containing spaces/quotes; our
+    # /DIR="...Stena DAW Verify..." and /LOG="..." args are exactly
+    # that shape, and a mangled command line can stop Inno on a
+    # parameter-error dialog that /SUPPRESSMSGBOXES does not cover
+    # (pass=1 fail=5, nothing installed, runs #9/#11/#13/#16).
+    # ProcessStartInfo.ArgumentList quotes each element correctly.
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Exe
+    $psi.UseShellExecute = $false
+    foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
+    Log "Launching $Label with $($ArgList.Count) args via ProcessStartInfo.ArgumentList"
+    $proc = [System.Diagnostics.Process]::Start($psi)
     if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
         Log "TIMEOUT: $Label did not exit within $TimeoutSec s; killing process tree."
+        # Diagnose BEFORE killing: a hidden dialog is the prime
+        # suspect, so record window titles of setup/app processes.
+        Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessName -match "stena|zrythm|setup|unins" } |
+            ForEach-Object {
+                Log "Hung process: $($_.ProcessName) ($($_.Id)) title='$($_.MainWindowTitle)' handle=$($_.MainWindowHandle)"
+            }
         try { & taskkill.exe /PID $proc.Id /T /F | Out-Null } catch {}
         Start-Sleep -Seconds 2
         # Kill any app instance the installer may have launched.
@@ -95,8 +114,6 @@ function Invoke-WithTimeout {
 function Invoke-SilentInstall {
     param([string]$Exe, [string]$Label)
     $innoLog = Join-Path (Split-Path $LogPath -Parent) "inno-$Label.log"
-    # /CLOSEAPPLICATIONS avoids a hidden "files in use" prompt on
-    # upgrade.
     # Run #11: silent install hung the full 600 s timeout, nothing
     # installed (pass=1 fail=5). Likely cause: CPack InnoSetup defaults
     # to PrivilegesRequired=admin, so setup waits on a UAC/privileges
@@ -118,10 +135,14 @@ function Invoke-SilentInstall {
     #   CPack [Run] launch entry is skipifsilent.
     # - license page / welcome prompt: /VERYSILENT + /SP- cover them.
     # - pre-created empty folder: Inno handles it; kept on purpose.
+    # Run #16: no embedded quotes (ArgumentList adds them around the
+    # whole /DIR=... element because it contains spaces), and drop
+    # /CLOSEAPPLICATIONS + /FORCECLOSEAPPLICATIONS: fresh CI install
+    # has no app running to close, and Restart Manager enumeration
+    # is a remaining hang suspect with zero benefit here.
     $args = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-",
               "/LANG=english",
-              "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS",
-              "/DIR=`"$InstallDir`"", "/LOG=`"$innoLog`"")
+              "/DIR=$InstallDir", "/LOG=$innoLog")
     Log "Installing ($Label): $Exe $($args -join ' ')"
     $code = Invoke-WithTimeout -Exe $Exe -ArgList $args -Label "installer ($Label)" -TimeoutSec 300
     Log "Installer ($Label) exit code: $code; Inno log: $innoLog"
@@ -270,8 +291,7 @@ if ($uninstaller -and -not $KeepInstalled) {
         Where-Object { $_.ProcessName -match "stena|zrythm" } |
         ForEach-Object { Log "Closing app process before uninstall: $($_.ProcessName) ($($_.Id))"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
     $code = Invoke-WithTimeout -Exe $uninstaller.FullName `
-        -ArgList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-                   "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS") `
+        -ArgList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") `
         -Label "uninstaller" -TimeoutSec 300
     Check "silent uninstall exit 0" ($code -eq 0) "(exit $code)"
     Start-Sleep -Seconds 2
