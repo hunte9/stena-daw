@@ -343,13 +343,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Create venv, install conan==2.34.0 only
+      - name: Create venv, install conan==2.34.0 + cyclonedx-python-lib
         run: |
           . ./ci/scripts/common.ps1
+          # cyclonedx-python-lib: upstream tools/generate_sbom.py does
+          # `from cyclonedx.schema import SchemaVersion` at configure
+          # time (run #13: ModuleNotFoundError, CMake warned "SBOM
+          # generation failed; skipping" and packaging still succeeded
+          # - non-fatal, but the SBOM silently never existed). CMake
+          # finds this venv's python via GITHUB_PATH below.
           Invoke-Logged "venv + conan" {
             python -m venv venv
-            & ./venv/Scripts/python.exe -m pip install "conan==2.34.0"
+            & ./venv/Scripts/python.exe -m pip install "conan==2.34.0" "cyclonedx-python-lib>=7,<12"
             & ./venv/Scripts/conan.exe --version
+            & ./venv/Scripts/python.exe -c "from cyclonedx.schema import SchemaVersion; print('cyclonedx OK', SchemaVersion)"
           }
           # Later steps use the venv's python/conan.
           "$env:GITHUB_WORKSPACE\venv\Scripts" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
@@ -552,8 +559,12 @@ jobs:
           . ./ci/scripts/common.ps1
           $installer = Get-ChildItem dist -Filter "StenaDAW-*-Setup.exe" |
             Select-Object -First 1
+          # Absolute log path under dist/logs so install-verify.log
+          # AND the Inno log beside it land in the logs artifact
+          # (run #13: relative /LOG path, inno log lost).
+          New-Item -ItemType Directory -Path dist/logs -Force | Out-Null
           Invoke-Logged "verify installer" {
-            pwsh -NoProfile -File ./ci/scripts/verify-installer.ps1 -InstallerPath $installer.FullName
+            pwsh -NoProfile -File ./ci/scripts/verify-installer.ps1 -InstallerPath $installer.FullName -LogPath "$PWD/dist/logs/install-verify.log"
           }
 
       - name: Upload installer + portable ZIP + hashes
@@ -590,6 +601,7 @@ jobs:
             ctest.log
             install-verify.log
             inno-*.log
+            dist/logs/*.log
           if-no-files-found: warn
           retention-days: 30
 
