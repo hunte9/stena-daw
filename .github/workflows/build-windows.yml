@@ -543,6 +543,10 @@ jobs:
           $msg | Out-File ctest.log -Encoding utf8
 
       - name: Verify installer (silent install, spaces path, uninstall)
+        # Run #9 hung here >75 min (installer/uninstaller waiting with no
+        # timeout). Cap the step; uploads below are always() so artifacts
+        # survive a verify timeout/failure.
+        timeout-minutes: 15
         if: ${{ !cancelled() && hashFiles('dist/*.exe') != '' }}
         run: |
           . ./ci/scripts/common.ps1
