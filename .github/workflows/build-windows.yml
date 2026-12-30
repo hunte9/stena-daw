@@ -1,0 +1,563 @@
+# Stena DAW - Windows build on GitHub Actions.
+#
+# OVERLAY REPO (hunte9/stena-daw, public, branch main): the repo contains
+# ONLY this workflow (.github/workflows/), ci/ and README.md. The full
+# upstream Zrythm source (170 MB + binaries) is NOT in the repo; the
+# "Fetch pinned upstream Zrythm source" step clones it at the pinned
+# commit in CI and merges it into the workspace root alongside ci/ and
+# .github/. In the staging folder this file lives at
+# ci/.github/workflows/build-windows.yml and is copied to
+# .github/workflows/build-windows.yml at the overlay repo root, with
+# ci/ copied to ci/ and ci/README.md's overlay README at the root.
+# See ci/README.md and ci/REPO-LAYOUT.md.
+#
+# Security posture (audit/AUDIT.md, 2026-12-30):
+#   - permissions: contents:read only; NO secrets are referenced anywhere.
+#     Never add AWS/GitHub/Apple credentials to this workflow, and never run
+#     upstream deploy/codesign scripts (deploy_file_to_s3.py,
+#     create_github_release.py, windows_codesign.ps1, ...).
+#   - persist-credentials: false, so no token sits in .git/config while
+#     Conan recipes (arbitrary Python) execute.
+#   - AUDIT GATE runs before anything from the conan-center-index submodule
+#     is executed: recipes are statically scanned, hard red flags fail here.
+#   - Only conan==2.34.0 is pip-installed (never the full requirements.txt,
+#     which pulls boto3/PyGithub/etc. that a build does not need).
+#
+# First-build expectations: Qt 6.12 + ~60 Conan packages build from source.
+# That takes HOURS and may exceed the 6-hour GitHub job limit on a cold
+# cache. The Conan cache is saved right after `conan install`, so a re-run
+# after a timeout/failure in later steps reuses it. If the timeout hits
+# DURING conan install, the cache save may not run (job cancelled) and the
+# next run starts cold again - if that happens repeatedly, split a
+# "prebuild Conan cache" job out. Cache limits: 10 GB total per repo,
+# entries unused for 7 days are evicted; a full Qt package cache may
+# approach that, so expect occasional cold rebuilds.
+
+name: Build Stena DAW (Windows)
+
+# Quoted so YAML 1.1 parsers do not read the key as boolean true.
+"on":
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner image. Profile needs MSVC 195 (VS 2026); windows-2025/windows-latest currently ship VS 2022 (194); patch_profile_to_runner (default on) patches the profile down to the runner."
+        type: choice
+        options:
+          - windows-2025
+          - windows-latest
+          - windows-2022
+        default: windows-2025
+      version:
+        description: "Stena DAW version for artifact names (independent of upstream version)."
+        type: string
+        default: "0.1.0"
+      require_rebrand:
+        description: "Fail if ci/rebrand/apply-rebrand.ps1 is missing. Turn off ONLY for an unbranded smoke build that will not be distributed."
+        type: boolean
+        default: true
+      rebrand_strict:
+        description: "Pass -Strict to apply-rebrand.ps1 (fails on missing icon assets / About credit). Forced ON for tag builds; leave off for the very first run."
+        type: boolean
+        default: false
+      patch_profile_to_runner:
+        description: "If runner MSVC != profile compiler.version (195), patch profile down to the runner version instead of failing. UNTESTED upstream (e.g. VS2022/194). Default ON so the first run actually attempts the build on the VS2022 runner."
+        type: boolean
+        default: true
+      run_tests:
+        description: "Run ctest after packaging. Test failure fails the job but artifacts/logs are still uploaded."
+        type: boolean
+        default: true
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+# Tag builds are releases: never cancel them. Manual runs may cancel.
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  UPSTREAM_PIN: "68ebc90c9c7ca2482f94b8853a4a8b31d9e74262" # v2.0.0-alpha.10
+  CONAN_HOME: ${{ github.workspace }}\conan-home
+  # Inputs are empty on tag pushes; fall back to release defaults.
+  INPUT_RUNNER: ${{ inputs.runner || 'windows-2025' }}
+  INPUT_VERSION: ${{ inputs.version || '' }}
+  # Push events (main/tags) carry no inputs: rebrand required, strict off
+  # (forced on for tags in the rebrand step), profile patched to the
+  # runner MSVC (UNTESTED, see input description), tests on.
+  REQUIRE_REBRAND: ${{ github.event_name == 'push' && 'true' || inputs.require_rebrand }}
+  REBRAND_STRICT: ${{ github.event_name == 'push' && 'false' || inputs.rebrand_strict }}
+  PATCH_PROFILE: ${{ github.event_name == 'push' && 'true' || inputs.patch_profile_to_runner }}
+  RUN_TESTS: ${{ github.event_name == 'push' && 'true' || inputs.run_tests }}
+  PYTHONUTF8: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  build:
+    name: Windows x64 (MSVC + Conan)
+    runs-on: ${{ inputs.runner || 'windows-2025' }}
+    # 360 min = the 6-hour GitHub-hosted job ceiling. Qt from source is why.
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Resolve version
+        run: |
+          $version = $env:INPUT_VERSION
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $version = $env:GITHUB_REF -replace "^refs/tags/v", ""
+          }
+          if (-not $version) { $version = "0.1.0" }
+          if ($version -notmatch "^[0-9A-Za-z][0-9A-Za-z.+\-]*$") {
+            Write-Host "::error::Version '$version' is not safe for artifact file names."
+            exit 1
+          }
+          Write-Host "Stena DAW version: $version (ref: $env:GITHUB_REF, runner: $env:INPUT_RUNNER)"
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Checkout overlay repo (CI + patches only, no upstream source)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          # No token in .git/config while recipe Python runs.
+          persist-credentials: false
+
+      # The overlay repo deliberately does not contain the upstream tree.
+      # Clone it here at the exact pinned commit, init its submodules
+      # (ext/conan-center-index carries the Qt recipe fork), then merge it
+      # into the workspace root alongside ci/ and .github/. Overlay files
+      # win collisions: our README.md stays README.md (upstream's becomes
+      # UPSTREAM-README.md), our .github/ and ci/ are never overwritten
+      # (upstream copies, if any, land as UPSTREAM-.github / UPSTREAM-ci).
+      # The upstream .git replaces the overlay .git in the build tree so
+      # the ancestry check and the AGPL source archive (git ls-files /
+      # git diff HEAD in make-source-archive.ps1) see the real source;
+      # the overlay commit SHA is recorded first and passed to the
+      # source archive + job summary. No credentials anywhere: public
+      # HTTPS clone, persist-credentials false above.
+      - name: Fetch pinned upstream Zrythm source
+        run: |
+          . ./ci/scripts/common.ps1
+          $overlayCommit = (git rev-parse HEAD).Trim()
+          Write-LogLine "Overlay repo commit: $overlayCommit (ref: $env:GITHUB_REF)"
+          "OVERLAY_COMMIT=$overlayCommit" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+          $upstreamDir = Join-Path $env:RUNNER_TEMP "upstream-zrythm"
+          if (Test-Path $upstreamDir) { Remove-Item $upstreamDir -Recurse -Force }
+          Invoke-Logged "clone upstream" {
+            git clone https://github.com/zrythm/zrythm.git $upstreamDir
+          }
+          Invoke-Logged "checkout pinned upstream commit" {
+            git -C $upstreamDir checkout --detach $env:UPSTREAM_PIN
+          }
+          $upstreamHead = (git -C $upstreamDir rev-parse HEAD).Trim()
+          if ($upstreamHead -ne $env:UPSTREAM_PIN) {
+            Write-Host "::error::Upstream HEAD $upstreamHead != pinned $env:UPSTREAM_PIN"
+            exit 1
+          }
+          Invoke-Logged "init upstream submodules" {
+            git -C $upstreamDir submodule update --init --recursive
+          }
+
+          Write-LogLine "Merging upstream tree into workspace root (overlay ci/, .github/, README.md win collisions)..."
+          $renames = @{
+            "README.md" = "UPSTREAM-README.md"
+            ".github"   = "UPSTREAM-.github"
+            "ci"        = "UPSTREAM-ci"
+          }
+          foreach ($item in Get-ChildItem -LiteralPath $upstreamDir -Force) {
+            if ($item.Name -eq ".git") { continue }  # handled last, below
+            $destName = $item.Name
+            if ($renames.ContainsKey($item.Name) -and
+                (Test-Path (Join-Path $env:GITHUB_WORKSPACE $item.Name))) {
+              $destName = $renames[$item.Name]
+              Write-LogLine "Collision: upstream $($item.Name) -> $destName (overlay version kept)"
+            }
+            $dest = Join-Path $env:GITHUB_WORKSPACE $destName
+            if (Test-Path $dest) {
+              Write-Host "::error::Unexpected collision merging upstream item: $destName already exists in overlay workspace."
+              exit 1
+            }
+            Move-Item -LiteralPath $item.FullName -Destination $dest
+          }
+          # Swap .git: build tree gets the upstream repo (ancestry check,
+          # submodule gitlinks under .git/modules, source-archive diff).
+          # The overlay .git has no credentials (persist-credentials:
+          # false) and the overlay SHA is already recorded above.
+          Remove-Item (Join-Path $env:GITHUB_WORKSPACE ".git") -Recurse -Force
+          Move-Item -LiteralPath (Join-Path $upstreamDir ".git") `
+            -Destination (Join-Path $env:GITHUB_WORKSPACE ".git")
+          Remove-Item $upstreamDir -Recurse -Force
+          Write-LogLine "Upstream $env:UPSTREAM_PIN merged. Workspace root now:"
+          Get-ChildItem -Force | Select-Object -ExpandProperty Name | ForEach-Object { Write-LogLine "  $_" }
+
+      - name: Verify pinned upstream commit and record versions
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "record versions" {
+            git rev-parse HEAD
+            git log -1 --format="%H %ci %s"
+            if (Test-Path VERSION.txt) { Write-Host "VERSION.txt: $(Get-Content VERSION.txt -Raw)" }
+            git submodule status --recursive
+            Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free -AutoSize
+          }
+          git merge-base --is-ancestor $env:UPSTREAM_PIN HEAD
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Pinned upstream commit $env:UPSTREAM_PIN is NOT an ancestor of HEAD."
+            Write-Host "The fetched upstream tree must be v2.0.0-alpha.10 ($env:UPSTREAM_PIN). Update UPSTREAM_PIN deliberately only after a new audit."
+            exit 1
+          }
+          Write-LogLine "Pinned upstream commit $env:UPSTREAM_PIN confirmed as ancestor of HEAD (overlay commit: $env:OVERLAY_COMMIT)."
+
+      # AUDIT GATE: static scan of the conan-center-index fork recipes.
+      # Must stay BEFORE Python/Conan setup so no recipe code can run first.
+      - name: "AUDIT GATE: scan conan-center-index recipes"
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "audit conan recipes" {
+            pwsh -NoProfile -File ./ci/scripts/audit-conan-recipes.ps1
+          }
+
+      # The Conan profile pins compiler.version=195 (VS 2026). GitHub
+      # windows-2025/windows-latest images have shipped VS 2022 (194), so
+      # check the real cl.exe NOW and fail in minute 2, not hour 3.
+      - name: Check MSVC version vs Conan profile, import vcvars environment
+        run: |
+          . ./ci/scripts/common.ps1
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { Write-Host "::error::vswhere.exe not found - no Visual Studio on this runner."; exit 1 }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | ConvertFrom-Json | Select-Object -First 1
+          if (-not $vs) { Write-Host "::error::No Visual Studio with C++ tools found on this runner."; exit 1 }
+          Write-LogLine "Visual Studio: $($vs.displayName) $($vs.installationVersion) at $($vs.installationPath)"
+
+          $cl = Get-ChildItem "$($vs.installationPath)\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $cl) { Write-Host "::error::cl.exe not found under $($vs.installationPath)"; exit 1 }
+          $clBanner = (& $cl.FullName 2>&1 | Select-Object -First 1) -join ""
+          Write-LogLine "cl.exe: $($cl.FullName)"
+          Write-LogLine "cl.exe banner: $clBanner"
+          if ($clBanner -notmatch "Version (\d+)\.(\d+)\.(\d+)") {
+            Write-Host "::error::Could not parse cl.exe version from banner: $clBanner"; exit 1
+          }
+          # Conan msvc numbering: cl 19.40 -> 194 (VS2022), 19.50 -> 195 (VS2026).
+          $detected = [int]$Matches[1] * 10 + [math]::Floor([int]$Matches[2] / 10)
+          Write-LogLine "Detected Conan compiler.version equivalent: $detected"
+
+          $profileVersion = 195
+          if (Test-Path "conan/profiles/_msvc") {
+            $m = Select-String -Path "conan/profiles/_msvc" -Pattern "compiler\.version\s*=\s*(\d+)" | Select-Object -First 1
+            if ($m) { $profileVersion = [int]$m.Matches[0].Groups[1].Value }
+          }
+          Write-LogLine "Conan profile compiler.version: $profileVersion"
+
+          "DETECTED_MSVC=$detected" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "PROFILE_MSVC_VERSION=$profileVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+          if ($detected -ne $profileVersion) {
+            if ($env:PATCH_PROFILE -eq "true") {
+              Write-Host "::warning::MSVC mismatch: runner=$detected profile=$profileVersion. patch_profile_to_runner is ON: profile will be patched to $detected (UNTESTED upstream)."
+              "PROFILE_PATCH_NEEDED=true" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+            } else {
+              Write-Host "::error::MSVC mismatch: this runner provides compiler.version=$detected but the Conan profile requires $profileVersion (VS 2026)."
+              Write-Host "Options: (1) pick a runner image with VS 2026 when GitHub ships one, or"
+              Write-Host "(2) re-run manually with patch_profile_to_runner=true to try building with $detected (untested upstream, expect recipe friction)."
+              exit 1
+            }
+          }
+
+          # Import vcvars64 environment (INCLUDE/LIB/PATH...) for later steps
+          # so cmake/ninja/conan find the MSVC toolchain.
+          $vcvars = "$($vs.installationPath)\VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path $vcvars)) { Write-Host "::error::vcvars64.bat not found: $vcvars"; exit 1 }
+          $envDump = cmd /c "`"$vcvars`" >nul 2>&1 && set"
+          foreach ($line in $envDump) {
+            if ($line -match "^([^=]+)=(.*)$") {
+              "$($Matches[1])=$($Matches[2])" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          Write-LogLine "vcvars64 environment imported."
+
+      # Rebrand (trademark): product name "Stena DAW", no Zrythm branding.
+      # Runs EARLY (before the hours-long Conan build) so anchor misses
+      # fail in minutes. Script: ci/rebrand/apply-rebrand.ps1
+      # (-SourceRoot/-ReportPath/-Strict; idempotent, writes nothing on
+      # anchor failure). ci/scripts/apply-rebrand.ps1 accepted as fallback
+      # location. Missing script + require_rebrand = hard fail, because an
+      # unbranded installer must not be distributed as Stena DAW.
+      # -Strict is forced on tag builds (release = given to Andre).
+      # Icon assets are committed base64-encoded (.b64) because the push
+      # path only carries UTF-8 text; decode them back to binaries here.
+      - name: Decode rebrand icon assets
+        run: |
+          foreach ($b64 in Get-ChildItem ci/rebrand/assets -Filter "*.b64") {
+            $out = $b64.FullName -replace '\.b64$', ''
+            [IO.File]::WriteAllBytes($out, [Convert]::FromBase64String((Get-Content $b64.FullName -Raw)))
+            Write-Host "Decoded $($b64.Name) -> $(Split-Path $out -Leaf) ($((Get-Item $out).Length) bytes)"
+          }
+
+      - name: Apply Stena DAW rebrand
+        run: |
+          . ./ci/scripts/common.ps1
+          $rebrand = $null
+          foreach ($candidate in @("ci/rebrand/apply-rebrand.ps1", "ci/scripts/apply-rebrand.ps1")) {
+            if (Test-Path $candidate) { $rebrand = $candidate; break }
+          }
+          if ($rebrand) {
+            $strict = ($env:REBRAND_STRICT -eq "true") -or ($env:GITHUB_REF -like "refs/tags/*")
+            Write-LogLine "Rebrand script: $rebrand (strict: $strict)"
+            Invoke-Logged "apply rebrand" {
+              if ($strict) {
+                pwsh -NoProfile -File "./$rebrand" -SourceRoot . -ReportPath rebrand-report.txt -Strict
+              } else {
+                pwsh -NoProfile -File "./$rebrand" -SourceRoot . -ReportPath rebrand-report.txt
+              }
+            }
+            "REBRAND_STATUS=applied (strict=$strict)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+            "NAME_SUFFIX=" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          } elseif ($env:REQUIRE_REBRAND -eq "false") {
+            Write-Host "::warning::apply-rebrand.ps1 missing and require_rebrand=false: building UNBRANDED SMOKE artifacts. Do NOT distribute these."
+            Write-LogLine "WARNING: unbranded smoke build - artifacts get -unbranded-smoke suffix."
+            "REBRAND_STATUS=NOT-APPLIED-unbranded-smoke" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+            "NAME_SUFFIX=-unbranded-smoke" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            Write-Host "::error::apply-rebrand.ps1 not found (looked in ci/rebrand/ and ci/scripts/) and require_rebrand is on."
+            Write-Host "Without the rebrand the installer carries Zrythm trademark branding and must not ship as Stena DAW."
+            Write-Host "Add the rebrand script, or re-run manually with require_rebrand=false for a smoke build only."
+            exit 1
+          }
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create venv, install conan==2.34.0 only
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "venv + conan" {
+            python -m venv venv
+            & ./venv/Scripts/python.exe -m pip install "conan==2.34.0"
+            & ./venv/Scripts/conan.exe --version
+          }
+          # Later steps use the venv's python/conan.
+          "$env:GITHUB_WORKSPACE\venv\Scripts" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Conan config install, local index remote, export recipes
+        run: |
+          . ./ci/scripts/common.ps1
+          # Dedicated CONAN_HOME (workspace/conan-home): `conan config
+          # install` overwrites profiles/settings under it by design.
+          Invoke-Logged "conan config install" { conan config install conan }
+
+          # Upstream global.conf may redirect core.cache:storage_path to a
+          # short path (Windows MAX_PATH defence). We remove that line so
+          # packages land under CONAN_HOME/p where actions/cache can save
+          # them. Trade-off: longer paths; if Qt fails with path-length
+          # errors, restore a short storage_path AND change the cache path
+          # below to match. The removed line is logged for visibility.
+          $globalConf = Join-Path $env:CONAN_HOME "global.conf"
+          if (Test-Path $globalConf) {
+            $kept = @()
+            foreach ($line in Get-Content $globalConf) {
+              if ($line -match "^\s*core\.cache:storage_path") {
+                Write-LogLine "Removing from global.conf (cache-path normalisation): $line"
+              } else { $kept += $line }
+            }
+            Set-Content -Path $globalConf -Value $kept -Encoding UTF8
+          }
+
+          if ($env:PROFILE_PATCH_NEEDED -eq "true") {
+            foreach ($profileFile in @("$env:CONAN_HOME\profiles\_msvc",
+                                       "$env:CONAN_HOME\profiles\msvc_release",
+                                       "conan\profiles\_msvc")) {
+              if (Test-Path $profileFile) {
+                (Get-Content $profileFile) -replace "compiler\.version\s*=\s*$env:PROFILE_MSVC_VERSION",
+                  "compiler.version=$env:DETECTED_MSVC" | Set-Content $profileFile -Encoding UTF8
+                Write-LogLine "Patched $profileFile to compiler.version=$env:DETECTED_MSVC (untested upstream)"
+              }
+            }
+          }
+
+          Invoke-Logged "conan remote add local index" {
+            conan remote add conan-local-index "$env:GITHUB_WORKSPACE\ext\conan-center-index" --force
+          }
+          Invoke-Logged "export recipes from local index" {
+            python tools/export_conan_recipes.py
+          }
+          conan profile show -pr msvc_release
+
+      # Cache the Conan package store. Key binds lockfile + profiles +
+      # workflow, so any of those changing starts a fresh cache (restore-keys
+      # still warm-starts from the previous one; conan builds only what is
+      # missing). 10 GB/repo limit, 7-day eviction: see header comment.
+      - name: Restore Conan package cache
+        id: cache_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}\conan-home\p
+          key: windows-conan-${{ env.INPUT_RUNNER }}-msvc${{ env.DETECTED_MSVC }}-${{ hashFiles('conan.lock', 'conan/profiles/**', '.github/workflows/build-windows.yml') }}
+          restore-keys: |
+            windows-conan-${{ env.INPUT_RUNNER }}-msvc${{ env.DETECTED_MSVC }}-
+
+      - name: Conan install dependencies (Qt + ~60 packages, hours on cold cache)
+        id: conan_install
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "conan install" {
+            conan install . -pr:h msvc_release -pr:b msvc_release --build=missing --lockfile=conan.lock
+          }
+
+      # Save the cache immediately, even if later steps fail, so the hours
+      # spent building Qt are not thrown away. Skipped on exact cache hit
+      # (nothing new) and when conan install never ran.
+      - name: Trim Conan cache before saving
+        if: ${{ !cancelled() && steps.cache_restore.outputs.cache-hit != 'true' && steps.conan_install.outcome != 'skipped' }}
+        continue-on-error: true
+        run: conan cache clean "*"
+
+      - name: Save Conan package cache
+        if: ${{ !cancelled() && steps.cache_restore.outputs.cache-hit != 'true' && steps.conan_install.outcome != 'skipped' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}\conan-home\p
+          key: windows-conan-${{ env.INPUT_RUNNER }}-msvc${{ env.DETECTED_MSVC }}-${{ hashFiles('conan.lock', 'conan/profiles/**', '.github/workflows/build-windows.yml') }}
+
+      - name: CMake configure
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "cmake configure" { cmake --preset default }
+
+      - name: Build Release
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "cmake build" {
+            cmake --build conanbuild/Release --config Release --parallel
+          }
+
+      - name: Ensure Inno Setup 6 (CPack INNOSETUP generator)
+        run: |
+          . ./ci/scripts/common.ps1
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($iscc) { Write-LogLine "ISCC on PATH: $($iscc.Source)"; exit 0 }
+          $known = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (Test-Path $known) {
+            "C:\Program Files (x86)\Inno Setup 6" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+            Write-LogLine "ISCC found at $known"
+            exit 0
+          }
+          Write-LogLine "Inno Setup not on runner image; installing via Chocolatey."
+          Invoke-Logged "choco install innosetup" {
+            choco install innosetup --yes --no-progress
+          }
+
+      # Package BEFORE tests: if ctest fails (alpha upstream, no audio
+      # device on runner), artifacts still exist for inspection while the
+      # job goes red so nobody mistakes it for a release.
+      - name: Package installer + portable ZIP
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "package" {
+            pwsh -NoProfile -File ./ci/scripts/package.ps1 -Version $env:VERSION -NameSuffix $env:NAME_SUFFIX
+          }
+
+      - name: Build AGPL corresponding-source archive
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "source archive" {
+            pwsh -NoProfile -File ./ci/scripts/make-source-archive.ps1 -Version $env:VERSION `
+              -UpstreamPin $env:UPSTREAM_PIN -RebrandStatus $env:REBRAND_STATUS `
+              -OverlayCommit $env:OVERLAY_COMMIT
+          }
+          # Recompute hashes now that the source archive is in dist/.
+          Invoke-Logged "final hashes" {
+            pwsh -NoProfile -File ./ci/scripts/package.ps1 -Version $env:VERSION -HashOnly
+          }
+
+      - name: Run tests (ctest)
+        id: ctest
+        if: ${{ env.RUN_TESTS != 'false' }}
+        run: |
+          . ./ci/scripts/common.ps1
+          # Fails the job on test failure; logs/artifacts upload anyway
+          # via the always() steps below.
+          Invoke-Logged "ctest" {
+            ctest --test-dir conanbuild/Release -C Release --output-on-failure --output-log ctest.log
+          }
+
+      - name: Verify installer (silent install, spaces path, uninstall)
+        if: ${{ !cancelled() && hashFiles('dist/*.exe') != '' }}
+        run: |
+          . ./ci/scripts/common.ps1
+          $installer = Get-ChildItem dist -Filter "StenaDAW-*-Setup.exe" |
+            Select-Object -First 1
+          Invoke-Logged "verify installer" {
+            pwsh -NoProfile -File ./ci/scripts/verify-installer.ps1 -InstallerPath $installer.FullName
+          }
+
+      - name: Upload installer + portable ZIP + hashes
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: StenaDAW-${{ env.VERSION }}-windows
+          path: |
+            dist/StenaDAW-*-Setup.exe
+            dist/StenaDAW-*-portable.zip
+            dist/SHA256SUMS.txt
+            dist/sizes.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload corresponding source archive (AGPL)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: StenaDAW-${{ env.VERSION }}-source
+          path: dist/StenaDAW-*-source.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: StenaDAW-${{ env.VERSION }}-logs
+          path: |
+            build-log.txt
+            audit-report.txt
+            rebrand-report.txt
+            ctest.log
+            install-verify.log
+            inno-*.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Job summary
+        if: ${{ always() }}
+        run: |
+          $lines = @(
+            "## Stena DAW $env:VERSION - Windows build",
+            "",
+            "- Runner: $env:INPUT_RUNNER (MSVC compiler.version detected: $env:DETECTED_MSVC, profile: $env:PROFILE_MSVC_VERSION)",
+            "- Upstream pin: $env:UPSTREAM_PIN (v2.0.0-alpha.10), fetched in CI (overlay repo holds CI + patches only)",
+            "- Overlay commit: $env:OVERLAY_COMMIT",
+            "- Rebrand: $env:REBRAND_STATUS",
+            "- Tests: ${{ steps.ctest.outcome }}",
+            "- Conan cache exact hit: ${{ steps.cache_restore.outputs.cache-hit }}",
+            "",
+            "Artifacts expire after 30 days - download installer, portable ZIP,",
+            "source archive (AGPL) and logs promptly. Installer is UNSIGNED:",
+            "SmartScreen will warn on first install (More info -> Run anyway).",
+            "Only Andre's PC proves: SmartScreen, taskbar icon/pin, Waves, audio."
+          )
+          if (Test-Path dist/SHA256SUMS.txt) {
+            $lines += @("", "### SHA-256", '```') + (Get-Content dist/SHA256SUMS.txt) + @('```')
+          }
+          $lines | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
