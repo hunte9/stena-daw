@@ -360,22 +360,34 @@ jobs:
           # install` overwrites profiles/settings under it by design.
           Invoke-Logged "conan config install" { conan config install conan }
 
-          # Upstream global.conf may redirect core.cache:storage_path to a
-          # short path (Windows MAX_PATH defence). We remove that line so
-          # packages land under CONAN_HOME/p where actions/cache can save
-          # them. Trade-off: longer paths; if Qt fails with path-length
-          # errors, restore a short storage_path AND change the cache path
-          # below to match. The removed line is logged for visibility.
+          # Run #6 root cause (from the real log): Windows MAX_PATH.
+          # Qt died at 5469/7088 on the two longest target names only
+          # (material/universal style impl plugins; basic/fusion/imagine
+          # built fine): the universal .moc include path was 261 chars,
+          # the material .obj 260 - past the 260 limit, so cl.exe reported
+          # C1083 "No such file or directory" / "compiler generated file:
+          # '': Invalid argument". No disk-full or OOM signs in the log.
+          # Upstream global.conf already defends against this with
+          # core.cache:storage_path=C:/conan_{{h[:6]}}; earlier runs
+          # REMOVED that line for cache normalisation, which caused the
+          # failure. Restore the defence with a fixed short path (fixed,
+          # not templated, so actions/cache below can save/restore it):
+          # C:/ch saves ~32 chars vs workspace/conan-home/p, putting the
+          # longest Qt path at ~229 chars. Cache restore-keys still match
+          # the run #6 cache, whose package dirs restore into C:\ch with
+          # the same layout, so pre-Qt packages are reused.
           $globalConf = Join-Path $env:CONAN_HOME "global.conf"
+          $kept = @()
           if (Test-Path $globalConf) {
-            $kept = @()
             foreach ($line in Get-Content $globalConf) {
               if ($line -match "^\s*core\.cache:storage_path") {
-                Write-LogLine "Removing from global.conf (cache-path normalisation): $line"
+                Write-LogLine "Replacing upstream storage_path (MAX_PATH defence, run #6): $line"
               } else { $kept += $line }
             }
-            Set-Content -Path $globalConf -Value $kept -Encoding UTF8
           }
+          $kept += "core.cache:storage_path=C:/ch"
+          Set-Content -Path $globalConf -Value $kept -Encoding UTF8
+          Write-LogLine "core.cache:storage_path=C:/ch (short path; longest Qt build path ~229 chars, under MAX_PATH 260)"
 
           if ($env:PROFILE_PATCH_NEEDED -eq "true") {
             foreach ($profileFile in @("$env:CONAN_HOME\profiles\_msvc",
@@ -407,18 +419,37 @@ jobs:
         id: cache_restore
         uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}\conan-home\p
+          path: C:\ch
           key: windows-conan-${{ env.INPUT_RUNNER }}-msvc${{ env.DETECTED_MSVC }}-${{ hashFiles('conan.lock', 'conan/profiles/**', '.github/workflows/build-windows.yml') }}
           restore-keys: |
             windows-conan-${{ env.INPUT_RUNNER }}-msvc${{ env.DETECTED_MSVC }}-
+
+      # Free disk on C: the Conan store now lives at C:/ch (MAX_PATH fix
+      # above) and the Qt build tree is many GB; runner images carry
+      # Android/.NET/etc we never use. (No jobs cap: run #6 built at -j4
+      # with no OOM signs; capping at 2 would ~double Qt time and risk
+      # the 360-min job ceiling.)
+      - name: Free runner disk space
+        continue-on-error: true
+        run: |
+          . ./ci/scripts/common.ps1
+          Write-LogLine "Free disk C before cleanup: $([math]::Round((Get-PSDrive C).Free/1GB,1)) GB"
+          foreach ($p in @("C:\Android", "C:\Program Files\dotnet", "C:\Program Files (x86)\Android",
+                           "C:\hostedtoolcache\windows\CodeQL", "C:\Program Files\MongoDB",
+                           "C:\Program Files\PostgreSQL", "C:\selenium")) {
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          Write-LogLine "Free disk C after cleanup: $([math]::Round((Get-PSDrive C).Free/1GB,1)) GB"
 
       - name: Conan install dependencies (Qt + ~60 packages, hours on cold cache)
         id: conan_install
         run: |
           . ./ci/scripts/common.ps1
+          Write-LogLine "Free disk C before conan install: $([math]::Round((Get-PSDrive C).Free/1GB,1)) GB"
           Invoke-Logged "conan install" {
             conan install . -pr:h msvc_release -pr:b msvc_release --build=missing --lockfile=conan.lock
           }
+          Write-LogLine "Free disk C after conan install: $([math]::Round((Get-PSDrive C).Free/1GB,1)) GB"
 
       # Save the cache immediately, even if later steps fail, so the hours
       # spent building Qt are not thrown away. Skipped on exact cache hit
@@ -432,7 +463,7 @@ jobs:
         if: ${{ !cancelled() && steps.cache_restore.outputs.cache-hit != 'true' && steps.conan_install.outcome != 'skipped' }}
         uses: actions/cache/save@v4
         with:
-          path: ${{ github.workspace }}\conan-home\p
+          path: C:\ch
           key: windows-conan-${{ env.INPUT_RUNNER }}-msvc${{ env.DETECTED_MSVC }}-${{ hashFiles('conan.lock', 'conan/profiles/**', '.github/workflows/build-windows.yml') }}
 
       - name: CMake configure
@@ -575,7 +606,16 @@ jobs:
         if: ${{ failure() }}
         run: |
           if (Test-Path build-log.txt) {
-            $tail = (Get-Content build-log.txt -Tail 40) -join "`n"
-            $esc = $tail.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
-            Write-Host "::error title=Build log tail::$esc"
+            # Run #6: plain tail was 40 lines of ninja progress, the actual
+            # error scrolled past and the annotation is capped ~4 KB.
+            # Surface error-looking lines first, then a short tail.
+            $errs = Select-String -Path build-log.txt -Pattern `
+              'error|FAILED|fatal|LNK[0-9]+|C[0-9]{4}:|no space|out of memory|CMake Error|ninja: build stopped|ERROR:' |
+              Select-Object -Last 25 | ForEach-Object { $_.Line }
+            $tail = Get-Content build-log.txt -Tail 8
+            $disk = (Get-PSDrive C).Free
+            $body = (@("Free disk C: $([math]::Round($disk/1GB,1)) GB", "--- error lines ---") + $errs + @("--- tail ---") + $tail) -join "`n"
+            if ($body.Length -gt 3500) { $body = $body.Substring($body.Length - 3500) }
+            $esc = $body.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+            Write-Host "::error title=Build failure errors::$esc"
           }
