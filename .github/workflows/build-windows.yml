@@ -395,7 +395,9 @@ jobs:
           Invoke-Logged "export recipes from local index" {
             python tools/export_conan_recipes.py
           }
-          conan profile show -pr msvc_release
+          # -pr alone sets host only; build profile would fall back to a
+          # nonexistent 'default' profile and fail (run #4, step 12).
+          conan profile show -pr:h msvc_release -pr:b msvc_release
 
       # Cache the Conan package store. Key binds lockfile + profiles +
       # workflow, so any of those changing starts a fresh cache (restore-keys
@@ -565,3 +567,15 @@ jobs:
           }
           $lines | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           $lines | ForEach-Object { Write-Host $_ }
+
+      # Public-repo annotations are readable without auth, unlike job
+      # logs/artifacts: surface the build-log tail so failures can be
+      # diagnosed from the API. No secrets exist in this workflow/log.
+      - name: Annotate failure with log tail
+        if: ${{ failure() }}
+        run: |
+          if (Test-Path build-log.txt) {
+            $tail = (Get-Content build-log.txt -Tail 40) -join "`n"
+            $esc = $tail.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+            Write-Host "::error title=Build log tail::$esc"
+          }
