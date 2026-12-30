@@ -1,0 +1,204 @@
+# verify-installer.ps1 - CI-side installer smoke checks (InnoSetup).
+#
+# What this proves on a GitHub Windows runner:
+#   - silent install works into a path WITH SPACES, including when the
+#     target folder was pre-created empty (the Stena 0.1.0 NSIS lesson:
+#     staging/swap logic must not assume the folder does not exist)
+#   - the app exe, Start Menu shortcut and uninstall registry entry exist
+#   - optional upgrade simulation: install -PreviousInstallerPath first,
+#     drop a marker file, install the new one over it, marker survives
+#   - silent uninstall removes the exe
+#
+# What this can NEVER prove (only Andre's real PC can):
+#   - SmartScreen behaviour for our unsigned installer ("More info ->
+#     Run anyway" wording in first-install instructions)
+#   - taskbar pin / icon cache correctness (Stena Splitter 2.0.47 lesson:
+#     check the icon where Andre sees it - taskbar, pinned shortcut)
+#   - Waves / WaveShell VST3 sub-plugin enumeration with his Waves install
+#   - WASAPI audio device behaviour, auto-update end-to-end against the
+#     live feed, per-user vs admin install on his profile
+#     (C:\Users\ADMIN WAREHOUSE\... has spaces in the profile itself)
+#
+# Exit code 0 = all hard checks passed. Warnings are printed but do not
+# fail (e.g. no Desktop shortcut - CPack/Inno may only create Start Menu).
+
+param(
+    [Parameter(Mandatory = $true)][string]$InstallerPath,
+    [string]$PreviousInstallerPath = "",
+    [string]$InstallDir = "",
+    [string]$LogPath = "install-verify.log",
+    [switch]$KeepInstalled
+)
+
+$ErrorActionPreference = "Stop"
+
+if ($InstallDir -eq "") {
+    $tempRoot = $env:RUNNER_TEMP
+    if (-not $tempRoot) { $tempRoot = $env:TEMP }
+    if (-not $tempRoot) { $tempRoot = [System.IO.Path]::GetTempPath() }
+    # Spaces in the path on purpose.
+    $InstallDir = Join-Path $tempRoot "Stena DAW Verify\StenaDAW"
+}
+
+$script:Pass = 0
+$script:Fail = 0
+$script:Warn = 0
+
+function Log {
+    param([string]$Message)
+    $line = "[{0}] {1}" -f (Get-Date -Format "HH:mm:ss"), $Message
+    Write-Host $line
+    Add-Content -Path $LogPath -Value $line -Encoding UTF8
+}
+function Check {
+    param([string]$Name, [bool]$Ok, [string]$Detail = "")
+    if ($Ok) { $script:Pass++; Log "PASS: $Name $Detail" }
+    else { $script:Fail++; Log "FAIL: $Name $Detail" }
+}
+function WarnCheck {
+    param([string]$Name, [bool]$Ok, [string]$Detail = "")
+    if ($Ok) { $script:Pass++; Log "PASS: $Name $Detail" }
+    else { $script:Warn++; Log "WARN: $Name $Detail" }
+}
+
+function Invoke-SilentInstall {
+    param([string]$Exe, [string]$Label)
+    $logDir = Split-Path $LogPath -Parent
+    $innoLog = if ($logDir) { Join-Path $logDir "inno-$Label.log" } else { "inno-$Label.log" }
+    $args = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+              "/DIR=`"$InstallDir`"", "/LOG=`"$innoLog`"")
+    Log "Installing ($Label): $Exe $($args -join ' ')"
+    $proc = Start-Process -FilePath $Exe -ArgumentList $args -Wait -PassThru
+    Log "Installer ($Label) exit code: $($proc.ExitCode); Inno log: $innoLog"
+    return $proc.ExitCode
+}
+
+function Find-AppExe {
+    if (-not (Test-Path $InstallDir)) { return $null }
+    $exes = Get-ChildItem -Path $InstallDir -Recurse -Filter "*.exe" |
+        Where-Object { $_.Name -notmatch "^unins\d+\.exe$" }
+    # Prefer the main app exe over helpers: largest, name hints first.
+    $preferred = $exes | Where-Object { $_.Name -match "stena|zrythm" } |
+        Sort-Object Length -Descending | Select-Object -First 1
+    if ($preferred) { return $preferred }
+    return $exes | Sort-Object Length -Descending | Select-Object -First 1
+}
+
+function Find-UninstallEntry {
+    $roots = @(
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+    )
+    foreach ($root in $roots) {
+        $entries = Get-ItemProperty "$root\*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -match "Stena|Zrythm" }
+        if ($entries) { return $entries | Select-Object -First 1 }
+    }
+    return $null
+}
+
+# ---- Preconditions ----------------------------------------------------------
+Set-Content -Path $LogPath -Value "Stena DAW installer verification - $(Get-Date -Format o)" -Encoding UTF8
+Log "Installer: $InstallerPath"
+Log "InstallDir (spaces on purpose): $InstallDir"
+if (-not (Test-Path $InstallerPath)) { Log "FAIL: installer not found"; exit 1 }
+$installerItem = Get-Item $InstallerPath
+Check "installer exists and non-empty" ($installerItem.Length -gt 0) "($($installerItem.Length) bytes)"
+Log "Installer SHA-256: $((Get-FileHash $InstallerPath -Algorithm SHA256).Hash.ToLower())"
+
+# Pre-create the target folder EMPTY: first-install must cope with it.
+if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }
+Log "Pre-created empty install folder (first-install edge case)."
+
+# ---- Optional previous version (upgrade simulation) -------------------------
+$markerPath = Join-Path $InstallDir "verify-marker.txt"
+if ($PreviousInstallerPath -ne "") {
+    if (-not (Test-Path $PreviousInstallerPath)) {
+        Log "FAIL: previous installer not found: $PreviousInstallerPath"; exit 1
+    }
+    $code = Invoke-SilentInstall -Exe $PreviousInstallerPath -Label "previous"
+    Check "previous version silent install exit 0" ($code -eq 0)
+    $prevExe = Find-AppExe
+    Check "previous version exe present" ($null -ne $prevExe) $(if ($prevExe) { "($($prevExe.FullName))" } else { "" })
+    Set-Content -Path $markerPath -Value "user data must survive upgrade" -Encoding ASCII
+    Log "Marker file placed; upgrade must not delete user files."
+}
+
+# ---- Install new version -----------------------------------------------------
+$code = Invoke-SilentInstall -Exe $InstallerPath -Label "new"
+Check "silent install exit 0" ($code -eq 0)
+
+$appExe = Find-AppExe
+Check "app exe present after install" ($null -ne $appExe) $(if ($appExe) { "($($appExe.FullName), $($appExe.Length) bytes)" } else { "" })
+if ($appExe -and $appExe.Name -match "zrythm") {
+    Log "WARN: exe still carries upstream name '$($appExe.Name)' - rebrand incomplete, do not distribute as Stena DAW."
+    $script:Warn++
+}
+if ($PreviousInstallerPath -ne "") {
+    Check "marker file survived upgrade" (Test-Path $markerPath)
+}
+
+# Shortcuts: Start Menu expected, Desktop may be an installer task.
+$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+$commonStart = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs"
+$smLinks = @()
+foreach ($base in @($startMenu, $commonStart)) {
+    if (Test-Path $base) {
+        $smLinks += Get-ChildItem -Path $base -Recurse -Filter "*.lnk" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "Stena|Zrythm" }
+    }
+}
+Check "Start Menu shortcut exists" ($smLinks.Count -gt 0) $(if ($smLinks) { "($($smLinks[0].FullName))" } else { "" })
+
+$desktopLinks = @()
+foreach ($base in @([Environment]::GetFolderPath("Desktop"),
+                    (Join-Path $env:PUBLIC "Desktop"))) {
+    if ($base -and (Test-Path $base)) {
+        $desktopLinks += Get-ChildItem -Path $base -Filter "*.lnk" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "Stena|Zrythm" }
+    }
+}
+WarnCheck "Desktop shortcut exists" ($desktopLinks.Count -gt 0) "(may be an opt-in installer task)"
+
+$entry = Find-UninstallEntry
+Check "uninstall registry entry exists" ($null -ne $entry) $(if ($entry) { "($($entry.DisplayName) $($entry.DisplayVersion))" } else { "" })
+if ($entry) {
+    WarnCheck "uninstall entry has DisplayIcon" ([bool]$entry.DisplayIcon) "($($entry.DisplayIcon))"
+    Log "UninstallString: $($entry.UninstallString)"
+}
+
+# App-level install.log (spec 04) - feature may not exist yet, warn only.
+$appLog = Join-Path $env:LOCALAPPDATA "StenaDAW\logs\install.log"
+WarnCheck "app install.log written" (Test-Path $appLog) "($appLog; spec 04 feature, may not exist yet)"
+
+# ---- Silent uninstall ---------------------------------------------------------
+$uninstaller = Get-ChildItem -Path $InstallDir -Filter "unins*.exe" -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+Check "uninstaller present" ($null -ne $uninstaller) $(if ($uninstaller) { "($($uninstaller.Name))" } else { "" })
+if ($uninstaller -and -not $KeepInstalled) {
+    $proc = Start-Process -FilePath $uninstaller.FullName `
+        -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+    Check "silent uninstall exit 0" ($proc.ExitCode -eq 0)
+    Start-Sleep -Seconds 2
+    $exeAfter = Find-AppExe
+    Check "app exe removed after uninstall" ($null -eq $exeAfter)
+    $entryAfter = Find-UninstallEntry
+    WarnCheck "uninstall entry removed" ($null -eq $entryAfter)
+    # Cleanup only our own verify folder - refuse anything unexpected.
+    $resolved = (Resolve-Path $InstallDir -ErrorAction SilentlyContinue)
+    if ($resolved -and $resolved.Path -like "*Stena DAW Verify*") {
+        Remove-Item $resolved.Path -Recurse -Force -ErrorAction SilentlyContinue
+        Log "Cleaned up verify folder."
+    } else {
+        Log "WARN: not cleaning $InstallDir (unexpected path)."
+    }
+}
+
+Log ""
+Log "Summary: pass=$script:Pass fail=$script:Fail warn=$script:Warn"
+Log "NOT proven here (Andre's PC only): SmartScreen, taskbar pin/icon cache,"
+Log "Waves/WaveShell enumeration, WASAPI audio, auto-update end-to-end."
+if ($script:Fail -gt 0) { Log "VERIFY_INSTALLER: FAILED"; exit 1 }
+Log "VERIFY_INSTALLER: PASSED"
+exit 0
