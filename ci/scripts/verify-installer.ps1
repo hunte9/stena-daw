@@ -61,16 +61,45 @@ function WarnCheck {
     else { $script:Warn++; Log "WARN: $Name $Detail" }
 }
 
+function Invoke-WithTimeout {
+    # Run #9 lesson: an Inno installer/uninstaller can hang forever in CI
+    # (post-install "launch app" entry, app still running at uninstall,
+    # a hidden prompt). Never wait unbounded: kill after the timeout and
+    # report exit code -999 so the check fails fast with a clear log.
+    param([string]$Exe, [string[]]$ArgList, [string]$Label, [int]$TimeoutSec = 600)
+    $proc = Start-Process -FilePath $Exe -ArgumentList $ArgList -PassThru
+    if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+        Log "TIMEOUT: $Label did not exit within $TimeoutSec s; killing process tree."
+        try { & taskkill.exe /PID $proc.Id /T /F | Out-Null } catch {}
+        Start-Sleep -Seconds 2
+        # Kill any app instance the installer may have launched.
+        Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessName -match "stena|zrythm" } |
+            ForEach-Object { Log "Killing leftover app process $($_.ProcessName) ($($_.Id))"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+        return -999
+    }
+    return $proc.ExitCode
+}
+
 function Invoke-SilentInstall {
     param([string]$Exe, [string]$Label)
     $logDir = Split-Path $LogPath -Parent
     $innoLog = if ($logDir) { Join-Path $logDir "inno-$Label.log" } else { "inno-$Label.log" }
+    # /TASKS= (empty) deselects optional tasks such as desktop icon and
+    # any post-install launch task; /CLOSEAPPLICATIONS avoids a hidden
+    # "files in use" prompt on upgrade.
     $args = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+              "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/TASKS=",
               "/DIR=`"$InstallDir`"", "/LOG=`"$innoLog`"")
     Log "Installing ($Label): $Exe $($args -join ' ')"
-    $proc = Start-Process -FilePath $Exe -ArgumentList $args -Wait -PassThru
-    Log "Installer ($Label) exit code: $($proc.ExitCode); Inno log: $innoLog"
-    return $proc.ExitCode
+    $code = Invoke-WithTimeout -Exe $Exe -ArgList $args -Label "installer ($Label)" -TimeoutSec 600
+    Log "Installer ($Label) exit code: $code; Inno log: $innoLog"
+    if (Test-Path $innoLog) {
+        Log "--- Inno log tail ($Label) ---"
+        Get-Content $innoLog -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Log $_ }
+        Log "--- end Inno log tail ---"
+    }
+    return $code
 }
 
 function Find-AppExe {
@@ -177,9 +206,16 @@ $uninstaller = Get-ChildItem -Path $InstallDir -Filter "unins*.exe" -ErrorAction
     Select-Object -First 1
 Check "uninstaller present" ($null -ne $uninstaller) $(if ($uninstaller) { "($($uninstaller.Name))" } else { "" })
 if ($uninstaller -and -not $KeepInstalled) {
-    $proc = Start-Process -FilePath $uninstaller.FullName `
-        -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
-    Check "silent uninstall exit 0" ($proc.ExitCode -eq 0)
+    # App may have been auto-launched by the installer; close it first so
+    # the uninstaller does not wait on locked files / a hidden prompt.
+    Get-Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessName -match "stena|zrythm" } |
+        ForEach-Object { Log "Closing app process before uninstall: $($_.ProcessName) ($($_.Id))"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+    $code = Invoke-WithTimeout -Exe $uninstaller.FullName `
+        -ArgList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                   "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS") `
+        -Label "uninstaller" -TimeoutSec 300
+    Check "silent uninstall exit 0" ($code -eq 0) "(exit $code)"
     Start-Sleep -Seconds 2
     $exeAfter = Find-AppExe
     Check "app exe removed after uninstall" ($null -eq $exeAfter)
