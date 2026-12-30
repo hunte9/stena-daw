@@ -137,7 +137,12 @@ function Invoke-ReplaceRule {
         [bool]$Required,
         [string]$AlreadyPattern
     )
-    if ($Pattern -match '(?i)copyright|license') {
+    # Guard: never let a rule target copyright/license text. A negative
+    # lookahead that EXCLUDES license lines (e.g. cmake-cpack's
+    # (?!.*LICENSE)) is the opposite of targeting them, so strip such
+    # exclusions before checking.
+    $guardPattern = $Pattern -replace '\(\?![^)]*(?i:copyright|license)[^)]*\)', ''
+    if ($guardPattern -match '(?i)copyright|license') {
         throw "Rule '$Id' pattern mentions copyright/license - refused."
     }
     if (-not $AlreadyPattern) { $AlreadyPattern = [regex]::Escape($Replacement) }
@@ -253,7 +258,7 @@ if (-not (Test-Path $cmakeLists) -or -not (Test-Path $versionFile)) {
 }
 $version = (Get-Content $versionFile -Raw).Trim()
 Add-Report "VERSION.txt: $version (expected pin $ExpectedVersion)"
-if ($version -notmatch [regex]::Escape($ExpectedVersion)) {
+if ($version -notmatch ('^v?' + [regex]::Escape($ExpectedVersion) + '$')) {
     Add-Warning "VERSION.txt is '$version', not the pinned '$ExpectedVersion'. Pin moved - re-verify every anchor (see README rebase strategy)."
 }
 
@@ -301,14 +306,30 @@ Invoke-ReplaceRule -Id 'qt-identity-domain' -Required $false `
     -Pattern 'setOrganizationDomain\s*\(\s*u?"zrythm\.org"(?:_s)?\s*\)' `
     -Replacement 'setOrganizationDomain(u"stena.my.id"_s)'
 
-# 3. Executable OUTPUT_NAME, if an anchor exists. No anchor = manual
-#    patch required before shipping (zrythm.exe must not reach Andre).
-Invoke-ReplaceRule -Id 'exe-output-name' -Required $false `
-    -Description 'OUTPUT_NAME zrythm/Zrythm -> StenaDAW' `
+# 3. Executable name: main GUI target is qt_add_executable(zrythm ...)
+#    in src/frontends/gui/CMakeLists.txt with a set_target_properties
+#    block right after. Insert OUTPUT_NAME StenaDAW there, and point
+#    CPack shortcut + InnoSetup run-executable at the new exe name.
+#    (zrythm.exe must not reach Andre.)
+$guiCMakeLists = Join-Path $SourceRoot 'src/frontends/gui/CMakeLists.txt'
+Invoke-ReplaceRule -Id 'exe-output-name' -Required $true `
+    -Description 'Insert OUTPUT_NAME "StenaDAW" into zrythm target properties' `
+    -Files @($guiCMakeLists) `
+    -Pattern '(?m)^(set_target_properties\(zrythm PROPERTIES\r?\n)(?!\s*OUTPUT_NAME)' `
+    -Replacement ('$1' + '  OUTPUT_NAME "StenaDAW"' + "`n") `
+    -AlreadyPattern 'OUTPUT_NAME\s+"StenaDAW"'
+Invoke-ReplaceRule -Id 'cpack-executables-exe' -Required $true `
+    -Description 'CPACK_PACKAGE_EXECUTABLES exe: "zrythm;..." -> "StenaDAW;..."' `
     -Files @($cmakeLists) `
-    -Pattern '(OUTPUT_NAME\s+"?)[Zz]rythm("?)' `
+    -Pattern '(CPACK_PACKAGE_EXECUTABLES\s+")zrythm(;)' `
     -Replacement '${1}StenaDAW$2' `
-    -AlreadyPattern 'OUTPUT_NAME\s+"?StenaDAW'
+    -AlreadyPattern 'CPACK_PACKAGE_EXECUTABLES\s+"StenaDAW;'
+Invoke-ReplaceRule -Id 'innosetup-run-exe' -Required $true `
+    -Description 'CPACK_INNOSETUP_RUN_EXECUTABLES: "zrythm" -> "StenaDAW"' `
+    -Files @($cmakeLists) `
+    -Pattern '(CPACK_INNOSETUP_RUN_EXECUTABLES\s+")zrythm(")' `
+    -Replacement '${1}StenaDAW$2' `
+    -AlreadyPattern 'CPACK_INNOSETUP_RUN_EXECUTABLES\s+"StenaDAW"'
 
 # 4. About credit: inserted manually (blind QML insertion is fragile);
 #    here we only verify both fragments exist somewhere in src/.
@@ -371,10 +392,12 @@ Invoke-AssetCopy -Id 'icon-ico' -AssetName 'stena-daw.ico' `
     -NamePattern '(?i)zrythm|icon|logo' -Extension '.ico'
 Invoke-AssetCopy -Id 'splash-png' -AssetName 'splash.png' `
     -NamePattern '(?i)splash' -Extension '.png'
-Invoke-AssetCopy -Id 'logo-png' -AssetName 'logo.png' `
-    -NamePattern '(?i)logo' -Extension '.png'
+# No logo-png rule: upstream has no app-logo PNG (only the splash PNG,
+# handled above); a broad 'logo' pattern would hit mimetype icons.
+# logo-svg only ever targets the app icon SVGs, never mimetype logos
+# (logo-vst.svg, logo-lv2.svg, ... are plugin-format icons).
 Invoke-AssetCopy -Id 'logo-svg' -AssetName 'logo.svg' `
-    -NamePattern '(?i)logo' -Extension '.svg'
+    -NamePattern '(?i)^zrythm(-monochrome)?\.svg$' -Extension '.svg'
 
 # 6. Discovery reports for manual-review surfaces (never auto-replaced).
 Invoke-DiscoveryRule -Id 'discover-innosetup' `
