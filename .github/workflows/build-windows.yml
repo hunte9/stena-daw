@@ -485,8 +485,14 @@ jobs:
           # preset. Dependent QML/E2E/benchmark options force OFF with it.
           # Release CI therefore builds app + packaging only, no tests.
           Invoke-Logged "cmake configure" {
+            # Run #16: annotation showed ModuleNotFoundError:
+            # cyclonedx despite venv install - CMake FindPython
+            # picked the system python, not the venv on GITHUB_PATH.
+            # Pin both Python variables to the venv interpreter.
             cmake --preset default -DZRYTHM_TESTS=OFF -DZRYTHM_QML_TESTS=OFF `
-              -DZRYTHM_E2E_TESTS=OFF -DZRYTHM_BENCHMARKS=OFF
+              -DZRYTHM_E2E_TESTS=OFF -DZRYTHM_BENCHMARKS=OFF `
+              "-DPython3_EXECUTABLE=$env:GITHUB_WORKSPACE\venv\Scripts\python.exe" `
+              "-DPython_EXECUTABLE=$env:GITHUB_WORKSPACE\venv\Scripts\python.exe"
           }
 
       - name: Build Release
