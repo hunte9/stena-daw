@@ -240,9 +240,13 @@ jobs:
           $cl = Get-ChildItem "$($vs.installationPath)\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" |
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $cl) { Write-Host "::error::cl.exe not found under $($vs.installationPath)"; exit 1 }
-          $clBanner = (& $cl.FullName 2>&1 | Select-Object -First 1) -join ""
+          # cl.exe with no args prints the version banner AND a usage line
+          # to stderr (order varies); capture ALL output and regex the lot.
+          # Run via cmd so stderr is plain text, not PowerShell ErrorRecords
+          # (common.ps1 sets ErrorActionPreference=Stop).
+          $clBanner = (cmd /c "`"$($cl.FullName)`" 2>&1" | Out-String).Trim()
           Write-LogLine "cl.exe: $($cl.FullName)"
-          Write-LogLine "cl.exe banner: $clBanner"
+          Write-LogLine "cl.exe banner: $($clBanner -replace '\r?\n', ' | ')"
           if ($clBanner -notmatch "Version (\d+)\.(\d+)\.(\d+)") {
             Write-Host "::error::Could not parse cl.exe version from banner: $clBanner"; exit 1
           }
