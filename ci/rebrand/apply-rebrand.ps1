@@ -266,7 +266,7 @@ $uiFiles = @($cppFiles) + @($qmlFiles)
 Invoke-ReplaceRule -Id 'cmake-cpack' -Required $true `
     -Description 'CPack branding lines in CMakeLists.txt: Zrythm -> StenaDAW' `
     -Files @($cmakeLists) `
-    -Pattern '(?m)^([^\r\n]*CPACK_[^\r\n]*?)Zrythm' `
+    -Pattern '(?m)^(?!.*LICENSE)([^\r\n]*CPACK_[^\r\n]*?)Zrythm' `
     -Replacement '$1StenaDAW' `
     -AlreadyPattern '(?m)^[^\r\n]*CPACK_[^\r\n]*StenaDAW'
 
@@ -274,7 +274,7 @@ Invoke-ReplaceRule -Id 'cmake-cpack' -Required $true `
 Invoke-ReplaceRule -Id 'cmake-cpack-shortcut' -Required $false `
     -Description 'CPACK_PACKAGE_EXECUTABLES display name: "StenaDAW" -> "Stena DAW"' `
     -Files @($cmakeLists) `
-    -Pattern '(CPACK_PACKAGE_EXECUTABLES[^\r\n]*")StenaDAW(")' `
+    -Pattern '(CPACK_PACKAGE_EXECUTABLES[^\r\n]*;)StenaDAW(")' `
     -Replacement '$1Stena DAW$2' `
     -AlreadyPattern 'CPACK_PACKAGE_EXECUTABLES[^\r\n]*"Stena DAW"'
 
@@ -283,23 +283,23 @@ Invoke-ReplaceRule -Id 'cmake-cpack-shortcut' -Required $false `
 Invoke-ReplaceRule -Id 'qt-identity-app' -Required $true `
     -Description 'setApplicationName("Zrythm") -> "StenaDAW"' `
     -Files $cppFiles `
-    -Pattern 'setApplicationName\(\s*"Zrythm"\s*\)' `
-    -Replacement 'setApplicationName("StenaDAW")'
+    -Pattern 'setApplicationName\s*\(\s*u?"Zrythm"(?:_s)?\s*\)' `
+    -Replacement 'setApplicationName(u"StenaDAW"_s)'
 Invoke-ReplaceRule -Id 'qt-identity-display' -Required $false `
     -Description 'setApplicationDisplayName("Zrythm") -> "Stena DAW"' `
     -Files $cppFiles `
-    -Pattern 'setApplicationDisplayName\(\s*"Zrythm"\s*\)' `
-    -Replacement 'setApplicationDisplayName("Stena DAW")'
+    -Pattern 'setApplicationDisplayName\s*\(\s*u?"Zrythm"(?:_s)?\s*\)' `
+    -Replacement 'setApplicationDisplayName(u"Stena DAW"_s)'
 Invoke-ReplaceRule -Id 'qt-identity-org' -Required $true `
     -Description 'setOrganizationName("Zrythm") -> "StenaDAW"' `
     -Files $cppFiles `
-    -Pattern 'setOrganizationName\(\s*"Zrythm"\s*\)' `
-    -Replacement 'setOrganizationName("StenaDAW")'
+    -Pattern 'setOrganizationName\s*\(\s*u?"Zrythm(?:\.org)?"(?:_s)?\s*\)' `
+    -Replacement 'setOrganizationName(u"StenaDAW"_s)'
 Invoke-ReplaceRule -Id 'qt-identity-domain' -Required $false `
     -Description 'setOrganizationDomain("zrythm.org") -> "stena.my.id"' `
     -Files $cppFiles `
-    -Pattern 'setOrganizationDomain\(\s*"zrythm\.org"\s*\)' `
-    -Replacement 'setOrganizationDomain("stena.my.id")'
+    -Pattern 'setOrganizationDomain\s*\(\s*u?"zrythm\.org"(?:_s)?\s*\)' `
+    -Replacement 'setOrganizationDomain(u"stena.my.id"_s)'
 
 # 3. Executable OUTPUT_NAME, if an anchor exists. No anchor = manual
 #    patch required before shipping (zrythm.exe must not reach Andre).
