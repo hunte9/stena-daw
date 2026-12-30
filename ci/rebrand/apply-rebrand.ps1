@@ -330,6 +330,25 @@ Invoke-ReplaceRule -Id 'innosetup-run-exe' -Required $true `
     -Pattern '(CPACK_INNOSETUP_RUN_EXECUTABLES\s+")zrythm(")' `
     -Replacement '${1}StenaDAW$2' `
     -AlreadyPattern 'CPACK_INNOSETUP_RUN_EXECUTABLES\s+"StenaDAW"'
+# Headless helper exe: run #11 portable ZIP still contained
+# bin/zrythm-headless.exe (package warning). Rename its output too;
+# no upstream name may reach Andre.
+$headlessCMakeLists = Join-Path $SourceRoot 'src/frontends/headless/CMakeLists.txt'
+Invoke-ReplaceRule -Id 'headless-output-name' -Required $true `
+    -Description 'Insert OUTPUT_NAME "StenaDAW-headless" for zrythm-headless target' `
+    -Files @($headlessCMakeLists) `
+    -Pattern '(?m)^(add_executable\(zrythm-headless\r?\n(?:.*\r?\n)*?\)\r?\n)(?!set_target_properties\(zrythm-headless)' `
+    -Replacement ('$1' + 'set_target_properties(zrythm-headless PROPERTIES OUTPUT_NAME "StenaDAW-headless")' + "`n") `
+    -AlreadyPattern 'OUTPUT_NAME\s+"StenaDAW-headless"'
+# Per-user installer: CPack InnoSetup defaults PrivilegesRequired=admin,
+# which hangs silent CI install on a privileges prompt (run #11,
+# pass=1 fail=5) and would demand admin on Andre's PC. Force lowest.
+Invoke-ReplaceRule -Id 'innosetup-privileges-lowest' -Required $true `
+    -Description 'CPACK_INNOSETUP_SETUP_PrivilegesRequired "lowest" (per-user, no UAC hang)' `
+    -Files @($cmakeLists) `
+    -Pattern '(?m)^(set\(CPACK_INNOSETUP_USE_MODERN_WIZARD ON\)\r?\n)(?!set\(CPACK_INNOSETUP_SETUP_PrivilegesRequired)' `
+    -Replacement ('$1' + 'set(CPACK_INNOSETUP_SETUP_PrivilegesRequired "lowest")' + "`n" + 'set(CPACK_INNOSETUP_SETUP_PrivilegesRequiredOverridesAllowed "dialog")' + "`n") `
+    -AlreadyPattern 'CPACK_INNOSETUP_SETUP_PrivilegesRequired\s+"lowest"'
 
 # 4. About credit: inserted manually (blind QML insertion is fragile);
 #    here we only verify both fragments exist somewhere in src/.
