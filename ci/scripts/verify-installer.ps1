@@ -88,11 +88,18 @@ function Invoke-SilentInstall {
     # /TASKS= (empty) deselects optional tasks such as desktop icon and
     # any post-install launch task; /CLOSEAPPLICATIONS avoids a hidden
     # "files in use" prompt on upgrade.
+    # Run #11: silent install hung the full 600 s timeout, nothing
+    # installed (pass=1 fail=5). Likely cause: CPack InnoSetup defaults
+    # to PrivilegesRequired=admin, so setup waits on a UAC/privileges
+    # prompt that /SUPPRESSMSGBOXES does not suppress. /CURRENTUSER
+    # forces per-user mode (also what Andre gets: per-user install, no
+    # admin). Rebrand also sets PrivilegesRequired=lowest in CPack.
     $args = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+              "/CURRENTUSER",
               "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/TASKS=",
               "/DIR=`"$InstallDir`"", "/LOG=`"$innoLog`"")
     Log "Installing ($Label): $Exe $($args -join ' ')"
-    $code = Invoke-WithTimeout -Exe $Exe -ArgList $args -Label "installer ($Label)" -TimeoutSec 600
+    $code = Invoke-WithTimeout -Exe $Exe -ArgList $args -Label "installer ($Label)" -TimeoutSec 300
     Log "Installer ($Label) exit code: $code; Inno log: $innoLog"
     if (Test-Path $innoLog) {
         Log "--- Inno log tail ($Label) ---"
