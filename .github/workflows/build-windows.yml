@@ -40,13 +40,13 @@ name: Build Stena DAW (Windows)
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner image. Profile needs MSVC 195 (VS 2026); windows-2025/windows-latest currently ship VS 2022 (194); patch_profile_to_runner (default on) patches the profile down to the runner."
+        description: "Runner image. DEFAULT windows-2022 (VS 2022 / MSVC 194): run #5 proved Qt 6.12.1 does not compile with VS 2026 MSVC 14.52 STL (C2338 incomplete-type delete in qabstractfileengine_p.h). windows-2025/windows-latest now ship VS 2026 (195) and will fail the same way until Qt is fixed; profile is patched down to 194 on windows-2022."
         type: choice
         options:
           - windows-2025
           - windows-latest
           - windows-2022
-        default: windows-2025
+        default: windows-2022
       version:
         description: "Stena DAW version for artifact names (independent of upstream version)."
         type: string
@@ -85,7 +85,7 @@ env:
   UPSTREAM_PIN: "68ebc90c9c7ca2482f94b8853a4a8b31d9e74262" # v2.0.0-alpha.10
   CONAN_HOME: ${{ github.workspace }}\conan-home
   # Inputs are empty on tag pushes; fall back to release defaults.
-  INPUT_RUNNER: ${{ inputs.runner || 'windows-2025' }}
+  INPUT_RUNNER: ${{ inputs.runner || 'windows-2022' }}
   INPUT_VERSION: ${{ inputs.version || '' }}
   # Push events (main/tags) carry no inputs: rebrand required, strict off
   # (forced on for tags in the rebrand step), profile patched to the
@@ -100,7 +100,7 @@ env:
 jobs:
   build:
     name: Windows x64 (MSVC + Conan)
-    runs-on: ${{ inputs.runner || 'windows-2025' }}
+    runs-on: ${{ inputs.runner || 'windows-2022' }}
     # 360 min = the 6-hour GitHub-hosted job ceiling. Qt from source is why.
     timeout-minutes: 360
     defaults:
