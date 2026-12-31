@@ -72,6 +72,100 @@ function WarnCheck {
     else { $script:Warn++; Log "WARN: $Name $Detail" }
 }
 
+function Get-PeImports {
+    # Pure-PowerShell PE import-table reader (no dumpbin dependency).
+    # Run #18 root-cause evidence: installer exited INSTANTLY with
+    # -1073741515 = 0xC0000135 STATUS_DLL_NOT_FOUND, before Inno even
+    # created its log. The setup loader (or its temp self-copy) could
+    # not resolve a load-time DLL. This names every imported DLL and
+    # whether it resolves in app dir / System32 / SysWOW64 / PATH, so
+    # the next run identifies the missing DLL instead of guessing.
+    param([string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $u16 = { param($o) [System.BitConverter]::ToUInt16($bytes, $o) }
+    $u32 = { param($o) [System.BitConverter]::ToUInt32($bytes, $o) }
+    if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        return @{ Machine = "not-PE"; Imports = @() }
+    }
+    $peOff = & $u32 0x3C
+    $machine = & $u16 ($peOff + 4)
+    $machineName = switch ($machine) {
+        0x8664 { "x64" } 0x014C { "x86" } 0xAA64 { "arm64" }
+        default { "0x{0:X4}" -f $machine }
+    }
+    $numSections = & $u16 ($peOff + 6)
+    $optSize = & $u16 ($peOff + 20)
+    $optOff = $peOff + 24
+    $magic = & $u16 $optOff
+    # Data directories: PE32+ starts at opt+112, PE32 at opt+96.
+    # Import table is directory index 1 (8 bytes each).
+    $dirBase = if ($magic -eq 0x20B) { $optOff + 112 } else { $optOff + 96 }
+    $importRva = & $u32 ($dirBase + 8)
+    $sections = @()
+    $secOff = $optOff + $optSize
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $s = $secOff + ($i * 40)
+        $sections += @{
+            VSize = & $u32 ($s + 8); VAddr = & $u32 ($s + 12)
+            RawSize = & $u32 ($s + 16); RawPtr = & $u32 ($s + 20)
+        }
+    }
+    $rvaToOff = {
+        param($rva)
+        foreach ($sec in $sections) {
+            $span = [Math]::Max($sec.VSize, $sec.RawSize)
+            if ($rva -ge $sec.VAddr -and $rva -lt ($sec.VAddr + $span)) {
+                return $sec.RawPtr + ($rva - $sec.VAddr)
+            }
+        }
+        return $rva
+    }
+    $imports = @()
+    if ($importRva -ne 0) {
+        $descOff = & $rvaToOff $importRva
+        while ($true) {
+            $nameRva = & $u32 ($descOff + 12)
+            if ($nameRva -eq 0) { break }
+            $nameOff = & $rvaToOff $nameRva
+            $end = $nameOff
+            while ($bytes[$end] -ne 0) { $end++ }
+            $imports += [System.Text.Encoding]::ASCII.GetString(
+                $bytes, $nameOff, $end - $nameOff)
+            $descOff += 20
+        }
+    }
+    return @{ Machine = $machineName; Imports = $imports }
+}
+
+function Log-PeDiagnostics {
+    param([string]$Path, [string]$Label)
+    try {
+        $pe = Get-PeImports -Path $Path
+        Log "PE diagnostics ($Label): machine=$($pe.Machine) imports=$($pe.Imports.Count)"
+        $searchDirs = @(
+            (Split-Path $Path -Parent),
+            "$env:SystemRoot\System32", "$env:SystemRoot\SysWOW64",
+            "$env:SystemRoot"
+        ) + ($env:PATH -split ";")
+        foreach ($dll in $pe.Imports) {
+            if ($dll -match "^api-ms-|^ext-ms-") {
+                Log "  import $dll (API-set, resolved by OS)"
+                continue
+            }
+            $found = $null
+            foreach ($dir in $searchDirs) {
+                if ($dir -and (Test-Path (Join-Path $dir $dll))) {
+                    $found = Join-Path $dir $dll; break
+                }
+            }
+            if ($found) { Log "  import $dll -> $found" }
+            else { Log "  import $dll -> NOT FOUND in app dir/System32/SysWOW64/PATH" }
+        }
+    } catch {
+        Log "WARN: PE diagnostics failed for ${Label}: $($_.Exception.Message)"
+    }
+}
+
 function Invoke-WithTimeout {
     # Run #9 lesson: an Inno installer/uninstaller can hang forever in CI
     # (post-install "launch app" entry, app still running at uninstall,
@@ -89,6 +183,18 @@ function Invoke-WithTimeout {
     $psi.FileName = $Exe
     $psi.UseShellExecute = $false
     foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
+    # Run #18: instant 0xC0000135 STATUS_DLL_NOT_FOUND. The CI PATH is
+    # polluted with Conan/Qt/mingw/Git tool dirs; a same-named DLL
+    # found there (wrong arch or missing its own dependency) can kill
+    # the Inno loader before it logs anything. Andre double-clicks the
+    # installer with a normal PATH, so verify with a sanitized one:
+    # system dirs only. PE diagnostics above still report resolution
+    # against the full CI PATH for comparison.
+    $cleanPath = "$env:SystemRoot\System32;$env:SystemRoot;" +
+        "$env:SystemRoot\System32\Wbem;" +
+        "$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+    $psi.Environment["PATH"] = $cleanPath
+    Log "Launching $Label with sanitized PATH (system dirs only)"
     Log "Launching $Label with $($ArgList.Count) args via ProcessStartInfo.ArgumentList"
     $proc = [System.Diagnostics.Process]::Start($psi)
     if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
@@ -98,8 +204,17 @@ function Invoke-WithTimeout {
         Get-Process -ErrorAction SilentlyContinue |
             Where-Object { $_.ProcessName -match "stena|zrythm|setup|unins" } |
             ForEach-Object {
-                Log "Hung process: $($_.ProcessName) ($($_.Id)) title='$($_.MainWindowTitle)' handle=$($_.MainWindowHandle)"
+                Log "Hung process: $($_.ProcessName) ($($_.Id)) title='$($_.MainWindowTitle)' handle=$($_.MainWindowHandle) cpu=$($_.CPU) threads=$($_.Threads.Count) responding=$($_.Responding)"
             }
+        # Child processes + command lines (Inno spawns a temp copy of
+        # itself; a child waiting on something is the real hang).
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "stena|zrythm|setup|unins" } |
+            ForEach-Object { Log "Hung CIM: $($_.Name) pid=$($_.ProcessId) parent=$($_.ParentProcessId) cmd=$($_.CommandLine)" }
+        # Newest temp entries: did setup extract its temp copy at all?
+        Get-ChildItem -Path $env:TEMP -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 10 |
+            ForEach-Object { Log "Temp newest: $($_.Name) $($_.LastWriteTime)" }
         try { & taskkill.exe /PID $proc.Id /T /F | Out-Null } catch {}
         Start-Sleep -Seconds 2
         # Kill any app instance the installer may have launched.
@@ -140,8 +255,15 @@ function Invoke-SilentInstall {
     # /CLOSEAPPLICATIONS + /FORCECLOSEAPPLICATIONS: fresh CI install
     # has no app running to close, and Restart Manager enumeration
     # is a remaining hang suspect with zero benefit here.
-    $args = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-",
-              "/LANG=english",
+    # Run #18: ArgumentList quoting + dropping Restart Manager flags
+    # did NOT fix the pre-logging hang (pass=1 fail=5 again). Reduce
+    # to the canonical minimal silent set: drop /SP- and /LANG too
+    # (English-only + ShowLanguageDialog=no already in the script),
+    # so the only non-default args left are /DIR and /LOG. Window
+    # titles/CPU/children/temp evidence in the logs artifact decides
+    # the next step - parent must read inno-new.log + hung-process
+    # lines from run #18 before another blind change.
+    $args = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
               "/DIR=$InstallDir", "/LOG=$innoLog")
     Log "Installing ($Label): $Exe $($args -join ' ')"
     $code = Invoke-WithTimeout -Exe $Exe -ArgList $args -Label "installer ($Label)" -TimeoutSec 300
@@ -214,6 +336,8 @@ if (-not (Test-Path $InstallerPath)) { Log "FAIL: installer not found"; exit 1 }
 $installerItem = Get-Item $InstallerPath
 Check "installer exists and non-empty" ($installerItem.Length -gt 0) "($($installerItem.Length) bytes)"
 Log "Installer SHA-256: $((Get-FileHash $InstallerPath -Algorithm SHA256).Hash.ToLower())"
+# Run #18: name the missing DLL up front (0xC0000135 evidence).
+Log-PeDiagnostics -Path $InstallerPath -Label "installer"
 
 # Pre-create the target folder EMPTY: first-install must cope with it.
 if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }
