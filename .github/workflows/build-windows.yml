@@ -354,9 +354,12 @@ jobs:
           # finds this venv's python via GITHUB_PATH below.
           Invoke-Logged "venv + conan" {
             python -m venv venv
-            & ./venv/Scripts/python.exe -m pip install "conan==2.34.0" "cyclonedx-python-lib>=7,<12"
+            # Run #18: cyclonedx imported but SBOM then died on
+            # ModuleNotFoundError: jsonschema (not pulled in without
+            # the validation extra) - install it explicitly.
+            & ./venv/Scripts/python.exe -m pip install "conan==2.34.0" "cyclonedx-python-lib>=7,<12" "jsonschema>=4"
             & ./venv/Scripts/conan.exe --version
-            & ./venv/Scripts/python.exe -c "from cyclonedx.schema import SchemaVersion; print('cyclonedx OK', SchemaVersion)"
+            & ./venv/Scripts/python.exe -c "from cyclonedx.schema import SchemaVersion; import jsonschema; print('cyclonedx+jsonschema OK', SchemaVersion)"
           }
           # Later steps use the venv's python/conan.
           "$env:GITHUB_WORKSPACE\venv\Scripts" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
@@ -506,7 +509,23 @@ jobs:
         run: |
           . ./ci/scripts/common.ps1
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if ($iscc) { Write-LogLine "ISCC on PATH: $($iscc.Source)"; exit 0 }
+          if ($iscc) {
+            Write-LogLine "ISCC on PATH: $($iscc.Source)"
+            # Run #18: installer died instantly 0xC0000135 (DLL not
+            # found) before Inno logging. Record exactly which Inno
+            # build produced it (chocolatey shim vs real ISCC) and its
+            # version, so the toolchain is evidence, not assumption.
+            $realIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $realIscc) {
+              $v = (Get-Item $realIscc).VersionInfo
+              Write-LogLine "Real ISCC: $realIscc version=$($v.FileVersion) product=$($v.ProductVersion)"
+            } else {
+              Write-LogLine "Real ISCC not at $realIscc (shim target unknown)"
+            }
+            $v2 = (Get-Item $iscc.Source).VersionInfo
+            Write-LogLine "PATH ISCC version=$($v2.FileVersion) product=$($v2.ProductVersion)"
+            exit 0
+          }
           $known = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (Test-Path $known) {
             "C:\Program Files (x86)\Inno Setup 6" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
