@@ -5,8 +5,11 @@
 
 #include <QAbstractNativeEventFilter>
 #include <QCoreApplication>
+#include <QDebug>
 #include <QGuiApplication>
+#include <QPointer>
 #include <QSet>
+#include <QTimer>
 #include <QWindow>
 
 #if defined(Q_OS_WIN)
@@ -116,12 +119,13 @@ public:
             hit = HTTOP;
           else if (bottom)
             hit = HTBOTTOM;
-          if (hit != HTCLIENT)
-            {
-              *result = hit;
-              return true;
-            }
-          return false;
+          // Answer HTCLIENT explicitly too: letting DefWindowProc
+          // decide would report HTCAPTION over the top strip (the
+          // window still has WS_CAPTION), so the logo/menu/window
+          // controls would drag the window instead of receiving
+          // clicks. Dragging is QML's startSystemMove() job.
+          *result = hit;
+          return true;
         }
       default:
         return false;
@@ -165,29 +169,68 @@ StenaWindowChrome::install (QWindow * window)
     {
       return;
     }
-  static const bool filter_installed = [] {
-    QCoreApplication::instance ()->installNativeEventFilter (
-      chrome_filter ());
-    return true;
-  }();
-  Q_UNUSED (filter_installed);
+  // Defer until the window is actually shown and has a platform
+  // handle. install() is called from StenaTitleBar's
+  // Component.onCompleted, i.e. while the ProjectWindow QML is
+  // still being created and before show(): calling winId() there
+  // forces early platform-window creation and SetWindowPos(
+  // SWP_FRAMECHANGED) then runs WM_NCCALCSIZE reentrantly inside
+  // QML object creation. Run #45 did not open on Andre's PC at
+  // all; never touch the native window before it exists on
+  // screen. If it never gets a handle, the native title bar
+  // simply stays and the app still opens.
+  QPointer<QWindow> guard (window);
 
-  const auto hwnd = reinterpret_cast<HWND> (window->winId ());
-  if (hwnd == nullptr)
+  auto apply = [guard] {
+    if (guard == nullptr || !integrated_enabled ()
+        || guard->handle () == nullptr)
+      {
+        return;
+      }
+    static const bool filter_installed = [] {
+      QCoreApplication::instance ()->installNativeEventFilter (
+        chrome_filter ());
+      return true;
+    }();
+    Q_UNUSED (filter_installed);
+
+    const auto hwnd = reinterpret_cast<HWND> (guard->winId ());
+    if (hwnd == nullptr || chrome_filter ()->windows.contains (hwnd))
+      {
+        return;
+      }
+    chrome_filter ()->windows.insert (hwnd);
+    qInfo ("StenaWindowChrome: integrated title bar installed");
+
+    // Keep the DWM drop shadow with the client area covering the
+    // whole window.
+    const MARGINS margins{ 0, 0, 1, 0 };
+    DwmExtendFrameIntoClientArea (hwnd, &margins);
+
+    // Recompute the frame so WM_NCCALCSIZE takes effect.
+    SetWindowPos (
+      hwnd, nullptr, 0, 0, 0, 0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+  };
+
+  if (window->isVisible () && window->handle () != nullptr)
     {
-      return;
+      // Already on screen: apply on the next event-loop turn, not
+      // reentrantly inside QML creation.
+      QTimer::singleShot (0, window, apply);
     }
-  chrome_filter ()->windows.insert (hwnd);
-
-  // Keep the DWM drop shadow with the client area covering the
-  // whole window.
-  const MARGINS margins{ 0, 0, 1, 0 };
-  DwmExtendFrameIntoClientArea (hwnd, &margins);
-
-  // Recompute the frame so WM_NCCALCSIZE takes effect immediately.
-  SetWindowPos (
-    hwnd, nullptr, 0, 0, 0, 0,
-    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+  else
+    {
+      QObject::connect (
+        window, &QWindow::visibleChanged, window,
+        [apply] (bool visible) {
+          if (visible)
+            {
+              QTimer::singleShot (0, apply);
+            }
+        },
+        Qt::SingleShotConnection);
+    }
 #else
   Q_UNUSED (window);
 #endif
