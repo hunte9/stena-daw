@@ -313,6 +313,16 @@ public:
       {
         return;
       }
+    // Never force platform-window creation from an event filter:
+    // winId() on a window without a handle creates the native
+    // window reentrantly (inside Show/WinIdChange delivery),
+    // which can recurse or corrupt Qt's window state. Run #45
+    // did not open on Andre's PC; only touch windows that
+    // already have a native handle.
+    if (window->handle () == nullptr)
+      {
+        return;
+      }
     const auto hwnd = reinterpret_cast<void *> (window->winId ());
     if (hwnd == nullptr)
       {
@@ -348,9 +358,11 @@ public:
 protected:
   bool eventFilter (QObject * watched, QEvent * event) override
   {
-    if (
-      event->type () == QEvent::Show
-      || event->type () == QEvent::WinIdChange)
+    // Show only, never WinIdChange: reacting to WinIdChange by
+    // calling winId() can recreate the platform window that is
+    // being torn down and recurse. The caption color only needs
+    // to be right when the window becomes visible.
+    if (event->type () == QEvent::Show)
       {
         if (auto * window = qobject_cast<QWindow *> (watched))
           {
