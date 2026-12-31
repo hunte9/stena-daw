@@ -328,6 +328,132 @@ function Find-UninstallEntry {
     return $null
 }
 
+function Get-ShortcutAppUserModelId {
+    # Reads System.AppUserModel.ID from a .lnk via IPropertyStore.
+    # The shortcut AUMID must equal the process AUMID (StenaDAW.App,
+    # set in main.cpp) or Windows shows the running app under a
+    # generic taskbar icon separate from the pinned shortcut - the
+    # run #30 failure. WScript.Shell cannot read this property.
+    param([string]$LinkPath)
+    if (-not ("StenaVerify.ShellProps" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace StenaVerify {
+  [StructLayout(LayoutKind.Sequential, Pack = 4)]
+  public struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+  [StructLayout(LayoutKind.Explicit)]
+  public struct PROPVARIANT {
+    [FieldOffset(0)] public ushort vt;
+    [FieldOffset(8)] public IntPtr pwszVal;
+  }
+  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"),
+   InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  public interface IPropertyStore {
+    int GetCount(out uint cProps);
+    int GetAt(uint iProp, out PROPERTYKEY pkey);
+    int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+    int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
+    int Commit();
+  }
+  public static class ShellProps {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHGetPropertyStoreFromParsingName(
+      string pszPath, IntPtr pbc, int flags, ref Guid riid,
+      [MarshalAs(UnmanagedType.Interface)] out IPropertyStore ppv);
+    [DllImport("ole32.dll")]
+    static extern int PropVariantClear(ref PROPVARIANT pv);
+    public static string GetAppUserModelId(string path) {
+      Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+      IPropertyStore store;
+      SHGetPropertyStoreFromParsingName(
+        path, IntPtr.Zero, 0, ref iid, out store);
+      try {
+        PROPERTYKEY key = new PROPERTYKEY {
+          fmtid = new Guid("9F4C2855-9F79-4E39-A8D0-E1D42DE1D5F3"),
+          pid = 5 };
+        PROPVARIANT pv;
+        int hr = store.GetValue(ref key, out pv);
+        if (hr != 0) return null;
+        try {
+          if (pv.vt != 31 || pv.pwszVal == IntPtr.Zero) return null;
+          return Marshal.PtrToStringUni(pv.pwszVal);
+        } finally { PropVariantClear(ref pv); }
+      } finally { Marshal.ReleaseComObject(store); }
+    }
+  }
+}
+"@
+    }
+    return [StenaVerify.ShellProps]::GetAppUserModelId($LinkPath)
+}
+
+function Get-ExeIconInfo {
+    # Walks the PE resource tree: RT_GROUP_ICON (14) entries give the
+    # icon sizes the shell can pick; RT_ICON (3) entries are the
+    # images themselves. Existence of type 14 alone (the old check)
+    # proved nothing about sizes or content.
+    param([string]$Path)
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $u16 = { param($o) [BitConverter]::ToUInt16($bytes, $o) }
+    $u32 = { param($o) [BitConverter]::ToUInt32($bytes, $o) }
+    $peOff = & $u32 0x3C
+    $numSections = & $u16 ($peOff + 6)
+    $optSize = & $u16 ($peOff + 20)
+    $optOff = $peOff + 24
+    $magic = & $u16 $optOff
+    $dirBase = if ($magic -eq 0x20B) { $optOff + 112 } else { $optOff + 96 }
+    $rsrcRva = & $u32 ($dirBase + 16)
+    $sections = @()
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $s = $optOff + $optSize + $i * 40
+        $sections += @{
+            VSize = & $u32 ($s + 8); VAddr = & $u32 ($s + 12)
+            RawSize = & $u32 ($s + 16); RawPtr = & $u32 ($s + 20)
+        }
+    }
+    $rvaToOff = {
+        param($rva)
+        foreach ($sec in $sections) {
+            $span = [Math]::Max($sec.VSize, $sec.RawSize)
+            if ($rva -ge $sec.VAddr -and $rva -lt ($sec.VAddr + $span)) {
+                return $sec.RawPtr + ($rva - $sec.VAddr)
+            }
+        }
+        return $rva
+    }
+    $script:IconSizes = @()
+    $script:IconImages = 0
+    if ($rsrcRva -eq 0) { return @{ Sizes = @(); Images = 0 } }
+    $rsrcOff = & $rvaToOff $rsrcRva
+    $walk = {
+        param($dirOff, $typeId)
+        $count = (& $u16 ($dirOff + 12)) + (& $u16 ($dirOff + 14))
+        for ($i = 0; $i -lt $count; $i++) {
+            $e = $dirOff + 16 + $i * 8
+            $name = & $u32 $e
+            $data = & $u32 ($e + 4)
+            if ($data -ge 2147483648) {
+                $childType = if ($typeId -eq -1) { [int]$name } else { $typeId }
+                & $walk ($rsrcOff + ($data -band 0x7FFFFFFF)) $childType
+            } elseif ($typeId -eq 14) {
+                $de = $rsrcOff + $data
+                $grp = & $rvaToOff (& $u32 $de)
+                $n = & $u16 ($grp + 4)
+                for ($j = 0; $j -lt $n; $j++) {
+                    $w = [int]$bytes[$grp + 6 + $j * 14]
+                    if ($w -eq 0) { $w = 256 }
+                    $script:IconSizes += $w
+                }
+            } elseif ($typeId -eq 3) {
+                $script:IconImages++
+            }
+        }
+    }
+    & $walk $rsrcOff -1
+    return @{ Sizes = $script:IconSizes; Images = $script:IconImages }
+}
+
 # ---- Preconditions ----------------------------------------------------------
 Set-Content -Path $LogPath -Value "Stena DAW installer verification - $(Get-Date -Format o)" -Encoding UTF8
 Log "Installer: $InstallerPath"
@@ -383,44 +509,62 @@ foreach ($base in @($startMenu, $commonStart)) {
 }
 Check "Start Menu shortcut exists" ($smLinks.Count -gt 0) $(if ($smLinks) { "($($smLinks[0].FullName))" } else { "" })
 
-# Icon identity (Andre 31 Dec: taskbar icon did not show). Shortcut must
-# carry an icon location (or inherit the exe icon resource), and the
-# exe must embed an RT_GROUP_ICON resource.
+# Icon identity (Andre 31 Dec: taskbar icon generic/blank in run #30
+# despite exe icon + process AUMID). Root causes were the shortcut
+# carrying no AppUserModelID and the window icon depending on the
+# qico plugin; assert every link of that chain here:
+#   shortcut AUMID == process AUMID, shortcut icon file exists,
+#   exe RT_GROUP_ICON sizes, shell-extractable icon, qico deployed.
 if ($smLinks.Count -gt 0) {
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut($smLinks[0].FullName)
     Log "Shortcut target: $($lnk.TargetPath) icon: $($lnk.IconLocation)"
+    Check "Start Menu shortcut target exists" (Test-Path $lnk.TargetPath) "($($lnk.TargetPath))"
     Check "Start Menu shortcut icon location set" ([bool]$lnk.IconLocation) "($($lnk.IconLocation))"
+    if ($lnk.IconLocation) {
+        $iconFile = ($lnk.IconLocation -split ",")[0].Trim('"')
+        Check "Start Menu shortcut icon file exists" (Test-Path $iconFile) "($iconFile)"
+    }
+    $shortcutAumid = $null
+    try { $shortcutAumid = Get-ShortcutAppUserModelId -LinkPath $smLinks[0].FullName }
+    catch { Log "WARN: reading shortcut AppUserModelID failed: $($_.Exception.Message)" }
+    Log "Shortcut AppUserModelID: $shortcutAumid (process AUMID: StenaDAW.App)"
+    Check "Start Menu shortcut AppUserModelID matches process" ($shortcutAumid -eq "StenaDAW.App") "($shortcutAumid)"
 }
 if ($appExe) {
-    $bytes = [IO.File]::ReadAllBytes($appExe.FullName)
-    $peOff = [BitConverter]::ToInt32($bytes, 0x3c)
-    $numSections = [BitConverter]::ToUInt16($bytes, $peOff + 6)
-    $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
-    $optOff = $peOff + 24
-    $rsrcRva = [BitConverter]::ToUInt32($bytes, $optOff + 112 + 16)
-    $rsrcOff = 0
-    for ($i = 0; $i -lt $numSections; $i++) {
-        $secOff = $optOff + $optSize + $i * 40
-        $vSize = [BitConverter]::ToUInt32($bytes, $secOff + 8)
-        $vAddr = [BitConverter]::ToUInt32($bytes, $secOff + 12)
-        $rawPtr = [BitConverter]::ToUInt32($bytes, $secOff + 20)
-        if ($rsrcRva -ge $vAddr -and $rsrcRva -lt ($vAddr + $vSize)) {
-            $rsrcOff = $rawPtr + ($rsrcRva - $vAddr)
+    $iconInfo = Get-ExeIconInfo -Path $appExe.FullName
+    Log "Exe icon sizes: $($iconInfo.Sizes -join ', ') (RT_ICON images: $($iconInfo.Images))"
+    Check "app exe embeds multi-size icon (RT_GROUP_ICON)" ($iconInfo.Sizes.Count -ge 5) "(sizes: $($iconInfo.Sizes -join ','))"
+    foreach ($need in @(16, 32, 48, 256)) {
+        Check "app exe icon has ${need}px size" ($iconInfo.Sizes -contains $need) ""
+    }
+    Check "app exe embeds icon images (RT_ICON)" ($iconInfo.Images -ge 5) "($($iconInfo.Images) images)"
+    # What the shell itself extracts for Explorer/taskbar.
+    try {
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+        $extracted = [System.Drawing.Icon]::ExtractAssociatedIcon($appExe.FullName)
+        Check "shell extracts associated icon from exe" ($null -ne $extracted -and $extracted.Width -ge 32) $(if ($extracted) { "($($extracted.Width)x$($extracted.Height))" } else { "" })
+        if ($extracted) { $extracted.Dispose() }
+    } catch {
+        WarnCheck "shell extracts associated icon from exe" $false "(System.Drawing unavailable: $($_.Exception.Message))"
+    }
+    # qico imageformat plugin: the .ico window-icon fallback needs
+    # it; the PNG primary icon does not, but its absence must be
+    # visible here instead of silently degrading on Andre's PC.
+    $qico = Get-ChildItem -Path $InstallDir -Recurse -Filter "qico.dll" -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    Check "qico imageformat plugin deployed" ($null -ne $qico) $(if ($qico) { "($($qico.FullName))" } else { "(not found under $InstallDir)" })
+    foreach ($pluginDir in @("imageformats", "iconengines", "platforms")) {
+        $dir = Get-ChildItem -Path $InstallDir -Recurse -Directory -Filter $pluginDir -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($dir) {
+            $dlls = (Get-ChildItem -Path $dir.FullName -Filter "*.dll" -ErrorAction SilentlyContinue).Name -join ", "
+            Log "Qt plugin dir ${pluginDir}: $dlls"
+        } else {
+            Log "Qt plugin dir ${pluginDir}: NOT FOUND under $InstallDir"
         }
     }
-    $hasGroupIcon = $false
-    if ($rsrcOff -gt 0) {
-        $named = [BitConverter]::ToUInt16($bytes, $rsrcOff + 12)
-        $ids = [BitConverter]::ToUInt16($bytes, $rsrcOff + 14)
-        for ($i = 0; $i -lt ($named + $ids); $i++) {
-            $typeId = [BitConverter]::ToUInt32($bytes, $rsrcOff + 16 + $i * 8)
-            if ($typeId -eq 14) { $hasGroupIcon = $true }
-        }
-    }
-    Check "app exe embeds icon resource (RT_GROUP_ICON)" $hasGroupIcon ""
 }
-
 $desktopLinks = @()
 foreach ($base in @([Environment]::GetFolderPath("Desktop"),
                     (Join-Path $env:PUBLIC "Desktop"))) {
@@ -430,11 +574,20 @@ foreach ($base in @([Environment]::GetFolderPath("Desktop"),
     }
 }
 WarnCheck "Desktop shortcut exists" ($desktopLinks.Count -gt 0) "(may be an opt-in installer task)"
+if ($desktopLinks.Count -gt 0) {
+    $desktopAumid = $null
+    try { $desktopAumid = Get-ShortcutAppUserModelId -LinkPath $desktopLinks[0].FullName } catch {}
+    Check "Desktop shortcut AppUserModelID matches process" ($desktopAumid -eq "StenaDAW.App") "($desktopAumid)"
+}
 
 $entry = Find-UninstallEntry
 Check "uninstall registry entry exists" ($null -ne $entry) $(if ($entry) { "($($entry.DisplayName) $($entry.DisplayVersion))" } else { "" })
 if ($entry) {
     Check "uninstall entry has DisplayIcon" ([bool]$entry.DisplayIcon) "($($entry.DisplayIcon))"
+    if ($entry.DisplayIcon) {
+        $displayIconFile = ($entry.DisplayIcon -split ",")[0].Trim('"')
+        Check "uninstall DisplayIcon file exists" (Test-Path $displayIconFile) "($displayIconFile)"
+    }
     Log "UninstallString: $($entry.UninstallString)"
 }
 
