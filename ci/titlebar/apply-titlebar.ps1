@@ -128,12 +128,13 @@ $patches = @(
     session: root.session
     }
   }
-  menuBar: StenaWindowChrome.integrated ? null : MainMenuBar {
+  menuBar: MainMenuBar {
     id: mainMenuBar
 
     enabled: !StenaWindowChrome.integrated
+    visible: !StenaWindowChrome.integrated
 '@
-        Marker = 'menuBar: StenaWindowChrome.integrated ? null'
+        Marker = 'visible: !StenaWindowChrome.integrated'
     }
 )
 
