@@ -111,7 +111,11 @@ Rectangle {
         MenuSeparator {
         }
 
-        MenuItem {
+        // Action, not MenuItem: MenuItem has no shortcut property
+        // (assigning one is a QML load error that killed startup
+        // in run #45/#48); Action inside a Menu becomes a MenuItem
+        // and the style shows the shortcut via action.shortcut.
+        Action {
           shortcut: StandardKey.Quit
           text: qsTr("Quit Stena DAW")
 
