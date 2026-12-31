@@ -22,10 +22,30 @@ workspace as tracks.
   FileImporter), named from file names, colored in order.
 - Songform chapters (`POST /songform`) become timeline markers.
 - Optional sign-in with the Stena Splitter account
-  (`POST /auth/login`, Bearer token, keep-signed-in stored in
-  QSettings). Stemming works without signing in because the backend
+  (`POST /auth/login`, Bearer token). Once signed in the user stays
+  signed in permanently until manual Sign Out: token + email are
+  stored in the app data folder (`stena-account.json`, migrated from
+  the old QSettings storage) and restored on every start/dialog
+  open. Signed-in state shows "✓ Signed in as <email>" + Sign Out
+  only (no email/password fields); sign-in success is confirmed
+  inline. Stemming works without signing in because the backend
   stem API is still open without a token for old clients — login is
   not a full lock, do not claim otherwise.
+- **Previous stems (history):** every completed stem is recorded in
+  `stem-history.json` in the app data folder (title, date, stem
+  mode, server job id, local folder/files, songform markers). The
+  dialog lists them newest first; **Import** re-imports tracks +
+  markers into the current project straight from disk, without
+  re-stemming. If local files are missing but the server job is
+  known, Import re-downloads from that job first (progress +
+  Cancel; cancelling stops only the download, not the finished
+  server job) and says so plainly when the job is gone from the
+  server. Stems already in `Documents/Stena DAW Stems` from before
+  this feature are seeded into the history (flat
+  `<Title> - NN <Stem>.flac` groups and per-song subfolders);
+  seeded entries have no job id/markers, so missing files there
+  cannot be re-downloaded. Folder opens the stems folder; Remove
+  deletes only the history entry, never the files.
 
 ## Honest limits (v1)
 
@@ -33,7 +53,16 @@ workspace as tracks.
   frontend, not the server API, so they do not come over yet. The
   dialog tells the user to set the project tempo to the song BPM.
 - YouTube import uses the server's free route; not every link works.
-- Duplicate songs return the finished job immediately (server dedup).
+- Duplicate songs return the finished job immediately (server dedup);
+  the history entry for that job is refreshed, not duplicated.
+- The server keep-signed-in token lives 30 days. The expiry date is
+  recorded locally so an expired session is shown as "session
+  expired, sign in again" on start, and any 401 from the server
+  (submit/poll/download/re-download) clears the dead token and
+  shows the same state — the dialog never pretends to still be
+  signed in. There is no known session-validation endpoint, so a
+  token revoked early server-side is only detected on the next
+  authenticated request.
 
 ## Patch mechanics
 
