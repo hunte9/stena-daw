@@ -347,6 +347,16 @@ jobs:
             pwsh -NoProfile -File ./ci/stem/apply-stem.ps1 -SourceRoot .
           }
 
+      # Stena perf + taskbar icon fixes (Andre verdict 31 Dec: waveform
+      # scroll lag even Clear 6, taskbar icon missing). Anchored
+      # patches + waveform peak-pyramid overlay, fail-fast.
+      - name: Apply Stena perf and icon fixes
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "apply perf" {
+            pwsh -NoProfile -File ./ci/perf/apply-perf.ps1 -SourceRoot .
+          }
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
