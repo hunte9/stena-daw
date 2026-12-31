@@ -695,7 +695,7 @@ jobs:
             # Run #7: C[0-9]{4}: matched warning codes and flooded the
             # annotation; match real errors only, keep the FIRST ones.
             $errs = Select-String -Path build-log.txt -Pattern `
-              'error C[0-9]+|error LNK[0-9]+|FAILED:|FAIL:|fatal error|unresolved external|undefined reference|CMake Error|ninja: build stopped|out of memory|No space left|ERROR:' |
+              'error C[0-9]+|error LNK[0-9]+|FAILED:|FAIL:|fatal error|unresolved external|undefined reference|CMake Error|ninja: build stopped|out of memory|No space left|ERROR:|\.qml:[0-9]+|Cannot assign|is not a type|Unable to assign|Failed to load' |
               Select-Object -First 25 | ForEach-Object { $_.Line }
             $tail = Get-Content build-log.txt -Tail 8
             $disk = (Get-PSDrive C).Free
