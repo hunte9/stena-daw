@@ -131,7 +131,7 @@ Q_SIGNALS:
   void signedInChanged ();
   void historyChanged ();
   void loginSucceeded (const QString &email);
-  void sessionExpired ();
+  void sessionExpiredNotice ();
 
   /**
    * @brief Stems downloaded and ready to import.

@@ -106,7 +106,7 @@ Dialog {
       root.statusMessage = qsTr("Signed in as %1. You stay signed in until you sign out.").arg(email);
       passwordField.text = "";
     }
-    onSessionExpired: {
+    onSessionExpiredNotice: {
       root.statusIsError = true;
       root.statusMessage = qsTr("Your Stena Splitter session expired. Sign in again below — stemming also works without signing in.");
     }

@@ -785,7 +785,7 @@ StenaStemClient::expireSession ()
   session_expired_ = true;
   saveAccount (); // keeps the email for prefill, drops the dead token
   Q_EMIT signedInChanged ();
-  Q_EMIT sessionExpired ();
+  Q_EMIT sessionExpiredNotice ();
 }
 
 // ------------------------------------------------------------------
