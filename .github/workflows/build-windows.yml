@@ -338,6 +338,15 @@ jobs:
             exit 1
           }
 
+      # Stena Stem integration: Stem menu/dialog + client for the
+      # Stena Splitter server. Anchored patches, fail-fast like rebrand.
+      - name: Apply Stena Stem integration
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "apply stem" {
+            pwsh -NoProfile -File ./ci/stem/apply-stem.ps1 -SourceRoot .
+          }
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
