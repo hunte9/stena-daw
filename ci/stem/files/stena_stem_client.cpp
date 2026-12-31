@@ -3,6 +3,10 @@
 
 #include "stena_stem_client.h"
 
+#include <algorithm>
+
+#include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -19,6 +23,7 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
 #include <QVariantMap>
 
 namespace zrythm::frontends::gui
@@ -109,6 +114,57 @@ error_message (const QJsonObject &obj, const QString &fallback)
   return msg.isEmpty () ? fallback : msg;
 }
 
+QString
+stems_root_dir ()
+{
+  const auto base =
+    QStandardPaths::writableLocation (QStandardPaths::DocumentsLocation);
+  return base + QStringLiteral ("/Stena DAW Stems");
+}
+
+QString
+account_file_path ()
+{
+  const auto base =
+    QStandardPaths::writableLocation (QStandardPaths::AppDataLocation);
+  return base + QStringLiteral ("/stena-account.json");
+}
+
+QString
+history_file_path ()
+{
+  const auto base =
+    QStandardPaths::writableLocation (QStandardPaths::AppDataLocation);
+  return base + QStringLiteral ("/stem-history.json");
+}
+
+QString
+mode_label (const QString &mode)
+{
+  if (mode == QStringLiteral ("biasa13"))
+    return QStringLiteral ("Standard 13");
+  if (mode == QStringLiteral ("clear6"))
+    return QStringLiteral ("Clear 6");
+  if (mode == QStringLiteral ("biasa6"))
+    return QStringLiteral ("Standard 6");
+  if (mode == QStringLiteral ("unknown13"))
+    return QStringLiteral ("13 stems");
+  return QStringLiteral ("6 stems");
+}
+
+// Stem display name from a downloaded file name
+// ("<Title> - 03 Kick.flac" -> "Kick"); falls back to the base name.
+QString
+stem_name_from_file_name (const QString &fileName)
+{
+  static const QRegularExpression re (
+    QStringLiteral (R"( - \d{2} (.+)\.flac$)"),
+    QRegularExpression::CaseInsensitiveOption);
+  const auto match = re.match (fileName);
+  return match.hasMatch () ? match.captured (1)
+                           : QFileInfo (fileName).completeBaseName ();
+}
+
 } // namespace
 
 StenaStemClient::StenaStemClient (QObject * parent)
@@ -119,11 +175,8 @@ StenaStemClient::StenaStemClient (QObject * parent)
   connect (
     poll_timer_, &QTimer::timeout, this, &StenaStemClient::pollStatus);
 
-  QSettings settings;
-  token_ = settings.value (QStringLiteral ("stenaStem/token")).toString ();
-  account_email_ =
-    settings.value (QStringLiteral ("stenaStem/email")).toString ();
-  keep_signed_in_ = !token_.isEmpty ();
+  loadAccount ();
+  loadHistory ();
 }
 
 StenaStemClient::~StenaStemClient () = default;
@@ -295,6 +348,8 @@ void
 StenaStemClient::submitJob (QNetworkReply * reply)
 {
   reply->deleteLater ();
+  if (!busy_)
+    return; // cancel() already reported the cancellation
   if (cancel_requested_)
     {
       cleanupJob ();
@@ -305,6 +360,14 @@ StenaStemClient::submitJob (QNetworkReply * reply)
   const auto obj = parse_json (reply, ok);
   const int  status =
     reply->attribute (QNetworkRequest::HttpStatusCodeAttribute).toInt ();
+  if (status == 401)
+    {
+      expireSession ();
+      finishWithError (QStringLiteral (
+        "Your Stena Splitter session expired. Sign in again, then "
+        "retry — stemming also works without signing in."));
+      return;
+    }
   if (!ok || (status != 200 && status != 201))
     {
       finishWithError (error_message (
@@ -348,6 +411,17 @@ StenaStemClient::pollStatus ()
     reply->deleteLater ();
     if (cancel_requested_ || job_id_.isEmpty ())
       return;
+    const int status =
+      reply->attribute (QNetworkRequest::HttpStatusCodeAttribute).toInt ();
+    if (status == 401)
+      {
+        poll_timer_->stop ();
+        expireSession ();
+        finishWithError (QStringLiteral (
+          "Your Stena Splitter session expired. Sign in again, then "
+          "retry — stemming also works without signing in."));
+        return;
+      }
     bool       ok = false;
     const auto obj = parse_json (reply, ok);
     if (!ok)
@@ -432,6 +506,8 @@ StenaStemClient::downloadNextStem ()
     reply->deleteLater ();
     if (active_reply_ == reply)
       active_reply_ = nullptr;
+    if (!busy_)
+      return; // cancel() already reported the cancellation
     if (cancel_requested_)
       {
         cleanupJob ();
@@ -441,6 +517,15 @@ StenaStemClient::downloadNextStem ()
     const int status =
       reply->attribute (QNetworkRequest::HttpStatusCodeAttribute).toInt ();
     const auto data = reply->readAll ();
+    if (status == 401)
+      {
+        expireSession ();
+        finishWithError (QStringLiteral (
+          "Your Stena Splitter session expired while downloading. "
+          "Sign in again, then import from Previous stems to retry "
+          "the download."));
+        return;
+      }
     if (status != 200 || data.isEmpty ())
       {
         finishWithError (QStringLiteral (
@@ -449,9 +534,7 @@ StenaStemClient::downloadNextStem ()
                            .arg (stemId));
         return;
       }
-    const auto base = QStandardPaths::writableLocation (
-      QStandardPaths::DocumentsLocation);
-    QDir dir (base + QStringLiteral ("/Stena DAW Stems"));
+    QDir dir (stems_root_dir ());
     if (!dir.exists ())
       dir.mkpath (QStringLiteral ("."));
     QString safeTitle = song_title_.isEmpty ()
@@ -483,6 +566,11 @@ StenaStemClient::downloadNextStem ()
 void
 StenaStemClient::fetchSongform ()
 {
+  if (!redownload_entry_id_.isEmpty ())
+    {
+      finishHistoryRedownload ();
+      return;
+    }
   setProgress (99, QStringLiteral ("Looking up song sections…"));
   const QJsonObject payload{
     { QStringLiteral ("title"), song_title_ },
@@ -494,6 +582,11 @@ StenaStemClient::fetchSongform ()
     req, QJsonDocument (payload).toJson (QJsonDocument::Compact));
   connect (reply, &QNetworkReply::finished, this, [this, reply] () {
     reply->deleteLater ();
+    if (!busy_ || cancel_requested_)
+      return; // cancelled while looking up sections: do not import
+    if (reply->attribute (QNetworkRequest::HttpStatusCodeAttribute).toInt ()
+        == 401)
+      expireSession (); // stems are already here; still import them
     QVariantList markers;
     bool         ok = false;
     const auto   obj = parse_json (reply, ok);
@@ -513,6 +606,7 @@ StenaStemClient::fetchSongform ()
       }
     const auto paths = downloaded_paths_;
     const auto names = stem_names_;
+    recordHistory (markers);
     cleanupJob ();
     setProgress (100, QStringLiteral ("Stems added to the project."));
     Q_EMIT finished (paths, names, markers);
@@ -528,7 +622,9 @@ StenaStemClient::cancel ()
   poll_timer_->stop ();
   if (active_reply_ != nullptr)
     active_reply_->abort ();
-  if (!job_id_.isEmpty ())
+  // Re-downloading a history entry must not cancel the (already
+  // finished) server job; only a live stemming job is cancelled.
+  if (!job_id_.isEmpty () && redownload_entry_id_.isEmpty ())
     {
       // Batal must really cancel the server job (Andre's rule).
       auto * reply = nam_->post (
@@ -542,21 +638,20 @@ StenaStemClient::cancel ()
 }
 
 void
-StenaStemClient::login (
-  const QString &email,
-  const QString &password,
-  bool           keepSignedIn)
+StenaStemClient::login (const QString &email, const QString &password)
 {
+  // Always request the long-lived (30 day) server session: the user
+  // stays signed in until they sign out manually.
   const QJsonObject payload{
     { QStringLiteral ("email"), email.trimmed () },
     { QStringLiteral ("password"), password },
-    { QStringLiteral ("keep_signed_in"), keepSignedIn },
+    { QStringLiteral ("keep_signed_in"), true },
   };
   auto req = make_request (QStringLiteral ("/auth/login"), QString{});
   req.setHeader (QNetworkRequest::ContentTypeHeader, "application/json");
   auto * reply = nam_->post (
     req, QJsonDocument (payload).toJson (QJsonDocument::Compact));
-  connect (reply, &QNetworkReply::finished, this, [this, reply, email, keepSignedIn] () {
+  connect (reply, &QNetworkReply::finished, this, [this, reply, email] () {
     reply->deleteLater ();
     bool       ok = false;
     const auto obj = parse_json (reply, ok);
@@ -569,20 +664,10 @@ StenaStemClient::login (
       }
     token_ = token;
     account_email_ = email.trimmed ();
-    keep_signed_in_ = keepSignedIn;
-    QSettings settings;
-    if (keepSignedIn)
-      {
-        settings.setValue (QStringLiteral ("stenaStem/token"), token_);
-        settings.setValue (
-          QStringLiteral ("stenaStem/email"), account_email_);
-      }
-    else
-      {
-        settings.remove (QStringLiteral ("stenaStem/token"));
-        settings.remove (QStringLiteral ("stenaStem/email"));
-      }
+    session_expired_ = false;
+    saveAccount ();
     Q_EMIT signedInChanged ();
+    Q_EMIT loginSucceeded (account_email_);
   });
 }
 
@@ -598,8 +683,9 @@ StenaStemClient::logout ()
     }
   token_.clear ();
   account_email_.clear ();
-  keep_signed_in_ = false;
-  QSettings settings;
+  session_expired_ = false;
+  QFile::remove (account_file_path ());
+  QSettings settings; // legacy storage from before app-data account file
   settings.remove (QStringLiteral ("stenaStem/token"));
   settings.remove (QStringLiteral ("stenaStem/email"));
   Q_EMIT signedInChanged ();
@@ -618,7 +704,498 @@ StenaStemClient::cleanupJob ()
   poll_timer_->stop ();
   job_id_.clear ();
   active_reply_ = nullptr;
+  redownload_entry_id_.clear ();
+  redownload_markers_.clear ();
   setBusy (false);
+}
+
+
+// ------------------------------------------------------------------
+// Account session (app data, permanent until manual sign-out)
+// ------------------------------------------------------------------
+
+void
+StenaStemClient::loadAccount ()
+{
+  QFile file (account_file_path ());
+  if (file.open (QIODevice::ReadOnly))
+    {
+      const auto obj =
+        QJsonDocument::fromJson (file.readAll ()).object ();
+      account_email_ = obj.value (QStringLiteral ("email")).toString ();
+      token_ = obj.value (QStringLiteral ("token")).toString ();
+      const auto expires = QDateTime::fromString (
+        obj.value (QStringLiteral ("expires_at")).toString (), Qt::ISODate);
+      if (!token_.isEmpty () && expires.isValid ()
+          && QDateTime::currentDateTime () > expires)
+        {
+          // Past the server token's 30 day lifetime: do not pretend
+          // to still be signed in.
+          token_.clear ();
+          session_expired_ = true;
+          saveAccount ();
+        }
+      return;
+    }
+  // Migrate a session stored by older builds in QSettings.
+  QSettings settings;
+  token_ = settings.value (QStringLiteral ("stenaStem/token")).toString ();
+  account_email_ =
+    settings.value (QStringLiteral ("stenaStem/email")).toString ();
+  if (!token_.isEmpty ())
+    {
+      saveAccount ();
+      settings.remove (QStringLiteral ("stenaStem/token"));
+      settings.remove (QStringLiteral ("stenaStem/email"));
+    }
+}
+
+void
+StenaStemClient::saveAccount () const
+{
+  const auto path = account_file_path ();
+  QDir ().mkpath (QFileInfo (path).absolutePath ());
+  const QJsonObject obj{
+    { QStringLiteral ("email"), account_email_ },
+    { QStringLiteral ("token"), token_ },
+    // Server keep-signed-in tokens live 30 days; recorded so an
+    // expired session is detected on start, not only on a 401.
+    { QStringLiteral ("expires_at"),
+      token_.isEmpty ()
+        ? QString{}
+        : QDateTime::currentDateTime ()
+            .addDays (30)
+            .toString (Qt::ISODate) },
+  };
+  QFile out (path + QStringLiteral (".tmp"));
+  if (!out.open (QIODevice::WriteOnly))
+    return;
+  out.write (QJsonDocument (obj).toJson (QJsonDocument::Compact));
+  out.close ();
+  QFile::remove (path);
+  QFile::rename (path + QStringLiteral (".tmp"), path);
+}
+
+void
+StenaStemClient::expireSession ()
+{
+  if (token_.isEmpty () && session_expired_)
+    return;
+  token_.clear ();
+  session_expired_ = true;
+  saveAccount (); // keeps the email for prefill, drops the dead token
+  Q_EMIT signedInChanged ();
+  Q_EMIT sessionExpired ();
+}
+
+// ------------------------------------------------------------------
+// Stem history (local JSON in the app data folder)
+// ------------------------------------------------------------------
+
+QVariantList
+StenaStemClient::history () const
+{
+  QVariantList list;
+  for (const auto &entry : history_entries_)
+    {
+      bool files_present = !entry.files.isEmpty ();
+      for (const auto &file : entry.files)
+        if (!QFileInfo::exists (file))
+          files_present = false;
+      const auto date =
+        QDateTime::fromString (entry.date_iso, Qt::ISODate);
+      list.append (QVariantMap{
+        { QStringLiteral ("id"), entry.id },
+        { QStringLiteral ("title"), entry.title },
+        { QStringLiteral ("dateText"),
+          date.isValid ()
+            ? date.toString (QStringLiteral ("d MMM yyyy, HH:mm"))
+            : QString{} },
+        { QStringLiteral ("modeLabel"), mode_label (entry.mode) },
+        { QStringLiteral ("stemCount"),
+          static_cast<int> (entry.files.size ()) },
+        { QStringLiteral ("filesPresent"), files_present },
+        { QStringLiteral ("canRedownload"), !entry.job_id.isEmpty () },
+      });
+    }
+  return list;
+}
+
+void
+StenaStemClient::loadHistory ()
+{
+  history_entries_.clear ();
+  QFile file (history_file_path ());
+  if (file.open (QIODevice::ReadOnly))
+    {
+      const auto doc = QJsonDocument::fromJson (file.readAll ());
+      const auto entries =
+        doc.object ().value (QStringLiteral ("entries")).toArray ();
+      for (const auto &value : entries)
+        {
+          const auto obj = value.toObject ();
+          HistoryEntry entry;
+          entry.id = obj.value (QStringLiteral ("id")).toString ();
+          entry.title = obj.value (QStringLiteral ("title")).toString ();
+          entry.date_iso = obj.value (QStringLiteral ("date")).toString ();
+          entry.mode = obj.value (QStringLiteral ("mode")).toString ();
+          entry.job_id = obj.value (QStringLiteral ("job_id")).toString ();
+          entry.source_url =
+            obj.value (QStringLiteral ("source_url")).toString ();
+          entry.folder = obj.value (QStringLiteral ("folder")).toString ();
+          for (const auto &f :
+               obj.value (QStringLiteral ("files")).toArray ())
+            entry.files.append (f.toString ());
+          for (const auto &n :
+               obj.value (QStringLiteral ("stem_names")).toArray ())
+            entry.stem_names.append (n.toString ());
+          for (const auto &m :
+               obj.value (QStringLiteral ("markers")).toArray ())
+            {
+              const auto marker = m.toObject ();
+              entry.markers.append (QVariantMap{
+                { QStringLiteral ("name"),
+                  marker.value (QStringLiteral ("name")).toString () },
+                { QStringLiteral ("time"),
+                  marker.value (QStringLiteral ("time")).toDouble () } });
+            }
+          if (!entry.id.isEmpty () && !entry.files.isEmpty ())
+            history_entries_.append (entry);
+        }
+    }
+  seedHistoryFromStemsFolder ();
+  Q_EMIT historyChanged ();
+}
+
+void
+StenaStemClient::saveHistory () const
+{
+  const auto path = history_file_path ();
+  QDir ().mkpath (QFileInfo (path).absolutePath ());
+  QJsonArray entries;
+  for (const auto &entry : history_entries_)
+    {
+      QJsonArray files;
+      for (const auto &f : entry.files)
+        files.append (f);
+      QJsonArray names;
+      for (const auto &n : entry.stem_names)
+        names.append (n);
+      QJsonArray markers;
+      for (const auto &m : entry.markers)
+        {
+          const auto marker = m.toMap ();
+          markers.append (QJsonObject{
+            { QStringLiteral ("name"),
+              marker.value (QStringLiteral ("name")).toString () },
+            { QStringLiteral ("time"),
+              marker.value (QStringLiteral ("time")).toDouble () } });
+        }
+      entries.append (QJsonObject{
+        { QStringLiteral ("id"), entry.id },
+        { QStringLiteral ("title"), entry.title },
+        { QStringLiteral ("date"), entry.date_iso },
+        { QStringLiteral ("mode"), entry.mode },
+        { QStringLiteral ("job_id"), entry.job_id },
+        { QStringLiteral ("source_url"), entry.source_url },
+        { QStringLiteral ("folder"), entry.folder },
+        { QStringLiteral ("files"), files },
+        { QStringLiteral ("stem_names"), names },
+        { QStringLiteral ("markers"), markers },
+      });
+    }
+  const QJsonObject root{
+    { QStringLiteral ("version"), 1 },
+    { QStringLiteral ("entries"), entries },
+  };
+  // Write to a temp file then replace, so a crash mid-write cannot
+  // truncate the history.
+  QFile out (path + QStringLiteral (".tmp"));
+  if (!out.open (QIODevice::WriteOnly))
+    return;
+  out.write (QJsonDocument (root).toJson (QJsonDocument::Indented));
+  out.close ();
+  QFile::remove (path);
+  QFile::rename (path + QStringLiteral (".tmp"), path);
+}
+
+void
+StenaStemClient::seedHistoryFromStemsFolder ()
+{
+  // Stems downloaded before the history feature (or copied in by
+  // hand) sit in Documents/Stena DAW Stems, either flat with
+  // "<Title> - NN <Stem>.flac" names or in one subfolder per song.
+  // Seed any group whose files are not recorded yet. Seeded entries
+  // have no server job id, so they cannot be re-downloaded.
+  const QDir root (stems_root_dir ());
+  if (!root.exists ())
+    return;
+
+  QStringList known_files;
+  for (const auto &entry : history_entries_)
+    known_files += entry.files;
+
+  struct Group
+  {
+    QString     title;
+    QString     folder;
+    QStringList files;
+    QDateTime   newest;
+  };
+  QList<Group> groups;
+  const auto   add_file = [&groups] (
+                            const QString &title, const QString &folder,
+                            const QFileInfo &info) {
+    for (auto &group : groups)
+      if (group.title == title && group.folder == folder)
+        {
+          group.files.append (info.absoluteFilePath ());
+          if (info.lastModified () > group.newest)
+            group.newest = info.lastModified ();
+          return;
+        }
+    groups.append (Group{
+      title, folder, { info.absoluteFilePath () }, info.lastModified () });
+  };
+
+  static const QRegularExpression flat_re (
+    QStringLiteral (R"(^(.+) - \d{2} .+\.flac$)"),
+    QRegularExpression::CaseInsensitiveOption);
+  const auto flat = root.entryInfoList (
+    { QStringLiteral ("*.flac") }, QDir::Files, QDir::Name);
+  for (const auto &info : flat)
+    {
+      const auto match = flat_re.match (info.fileName ());
+      if (match.hasMatch ())
+        add_file (match.captured (1), root.absolutePath (), info);
+    }
+  const auto subdirs = root.entryInfoList (
+    QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+  for (const auto &subdir : subdirs)
+    {
+      const QDir dir (subdir.absoluteFilePath ());
+      const auto files = dir.entryInfoList (
+        { QStringLiteral ("*.flac") }, QDir::Files, QDir::Name);
+      for (const auto &info : files)
+        add_file (subdir.fileName (), dir.absolutePath (), info);
+    }
+
+  bool changed = false;
+  for (auto &group : groups)
+    {
+      bool known = false;
+      for (const auto &file : group.files)
+        if (known_files.contains (file))
+          known = true;
+      if (known || group.files.isEmpty ())
+        continue;
+      group.files.sort ();
+      HistoryEntry entry;
+      entry.id = QUuid::createUuid ().toString (QUuid::WithoutBraces);
+      entry.title = group.title;
+      entry.date_iso = group.newest.toString (Qt::ISODate);
+      entry.mode = group.files.size () > 6
+                     ? QStringLiteral ("unknown13")
+                     : QStringLiteral ("unknown6");
+      entry.folder = group.folder;
+      entry.files = group.files;
+      for (const auto &file : group.files)
+        entry.stem_names.append (
+          stem_name_from_file_name (QFileInfo (file).fileName ()));
+      history_entries_.append (entry);
+      changed = true;
+    }
+  if (changed)
+    {
+      std::sort (
+        history_entries_.begin (), history_entries_.end (),
+        [] (const HistoryEntry &a, const HistoryEntry &b) {
+          return a.date_iso > b.date_iso;
+        });
+      saveHistory ();
+    }
+}
+
+void
+StenaStemClient::recordHistory (const QVariantList &markers)
+{
+  HistoryEntry entry;
+  entry.id = QUuid::createUuid ().toString (QUuid::WithoutBraces);
+  entry.title = song_title_.isEmpty () ? QStringLiteral ("Song") : song_title_;
+  entry.date_iso = QDateTime::currentDateTime ().toString (Qt::ISODate);
+  entry.mode = mode_;
+  entry.job_id = job_id_;
+  entry.source_url = source_url_;
+  entry.folder = stems_root_dir ();
+  entry.files = downloaded_paths_;
+  entry.stem_names = stem_names_;
+  entry.markers = markers;
+
+  // Re-stemming the same song returns the same server job (dedup):
+  // refresh that entry instead of piling up duplicates.
+  for (int i = 0; i < history_entries_.size (); ++i)
+    if (!job_id_.isEmpty () && history_entries_.at (i).job_id == job_id_)
+      {
+        entry.id = history_entries_.at (i).id;
+        history_entries_.removeAt (i);
+        break;
+      }
+  history_entries_.prepend (entry);
+  while (history_entries_.size () > 200)
+    history_entries_.removeLast ();
+  saveHistory ();
+  Q_EMIT historyChanged ();
+}
+
+void
+StenaStemClient::refreshHistory ()
+{
+  loadHistory ();
+}
+
+void
+StenaStemClient::removeHistoryEntry (const QString &id)
+{
+  for (int i = 0; i < history_entries_.size (); ++i)
+    if (history_entries_.at (i).id == id)
+      {
+        history_entries_.removeAt (i);
+        saveHistory ();
+        Q_EMIT historyChanged ();
+        return;
+      }
+}
+
+void
+StenaStemClient::openHistoryFolder (const QString &id)
+{
+  for (const auto &entry : history_entries_)
+    if (entry.id == id)
+      {
+        QDesktopServices::openUrl (
+          QUrl::fromLocalFile (entry.folder));
+        return;
+      }
+}
+
+void
+StenaStemClient::importHistoryEntry (const QString &id)
+{
+  if (busy_)
+    return;
+  for (const auto &entry : history_entries_)
+    {
+      if (entry.id != id)
+        continue;
+      bool files_present = !entry.files.isEmpty ();
+      for (const auto &file : entry.files)
+        if (!QFileInfo::exists (file))
+          files_present = false;
+      if (files_present)
+        {
+          // Straight from disk: no server, no re-stemming.
+          setSongTitle (entry.title);
+          setProgress (100, QStringLiteral ("Stems added to the project."));
+          Q_EMIT finished (entry.files, entry.stem_names, entry.markers);
+          return;
+        }
+      if (entry.job_id.isEmpty ())
+        {
+          Q_EMIT failed (QStringLiteral (
+            "The local stem files for \"%1\" are missing and this "
+            "entry has no server job to download from. Stem the "
+            "song again to recreate them.")
+                           .arg (entry.title));
+          return;
+        }
+      startHistoryRedownload (entry);
+      return;
+    }
+}
+
+void
+StenaStemClient::startHistoryRedownload (const HistoryEntry &entry)
+{
+  mode_ = entry.mode;
+  job_id_ = entry.job_id;
+  source_url_ = entry.source_url;
+  redownload_entry_id_ = entry.id;
+  redownload_markers_ = entry.markers;
+  cancel_requested_ = false;
+  setSongTitle (entry.title);
+  setBusy (true);
+  setProgress (
+    5, QStringLiteral ("Checking the stem server for \"%1\"…")
+         .arg (entry.title));
+
+  auto * reply = nam_->get (
+    make_request (QStringLiteral ("/jobs/") + job_id_, token_));
+  active_reply_ = reply;
+  connect (reply, &QNetworkReply::finished, this, [this, reply] () {
+    reply->deleteLater ();
+    if (active_reply_ == reply)
+      active_reply_ = nullptr;
+    if (!busy_)
+      return; // cancel() already reported the cancellation
+    if (cancel_requested_)
+      {
+        cleanupJob ();
+        Q_EMIT cancelled ();
+        return;
+      }
+    bool       ok = false;
+    const auto obj = parse_json (reply, ok);
+    const int  status =
+      reply->attribute (QNetworkRequest::HttpStatusCodeAttribute).toInt ();
+    const auto stage = obj.value (QStringLiteral ("stage")).toString ();
+    if (status == 401)
+      {
+        expireSession ();
+        finishWithError (QStringLiteral (
+          "Your Stena Splitter session expired. Sign in again, then "
+          "use Import to retry the download."));
+        return;
+      }
+    if (!ok || status == 404 || stage == QStringLiteral ("error")
+        || stage == QStringLiteral ("cancelled"))
+      {
+        finishWithError (QStringLiteral (
+          "Those stems are no longer on the stem server. Stem the "
+          "song again to recreate them."));
+        return;
+      }
+    if (stage == QStringLiteral ("done"))
+      {
+        setProgress (90, QStringLiteral ("Downloading stems…"));
+        downloadStems ();
+        return;
+      }
+    // Job is somehow still running: follow it like a fresh stem.
+    setProgress (qMin (obj.value (QStringLiteral ("percent")).toInt (10), 88),
+                 stage_label (stage));
+    poll_timer_->start ();
+  });
+}
+
+void
+StenaStemClient::finishHistoryRedownload ()
+{
+  const auto paths = downloaded_paths_;
+  const auto names = stem_names_;
+  const auto markers = redownload_markers_;
+  for (auto &entry : history_entries_)
+    if (entry.id == redownload_entry_id_)
+      {
+        entry.files = paths;
+        entry.stem_names = names;
+        entry.folder = stems_root_dir ();
+        break;
+      }
+  saveHistory ();
+  Q_EMIT historyChanged ();
+  cleanupJob ();
+  setProgress (100, QStringLiteral ("Stems added to the project."));
+  Q_EMIT finished (paths, names, markers);
 }
 
 } // namespace zrythm::frontends::gui
