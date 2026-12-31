@@ -357,6 +357,15 @@ jobs:
             pwsh -NoProfile -File ./ci/perf/apply-perf.ps1 -SourceRoot .
           }
 
+      # Integrated title bar (Logic Pro style): logo menu + menus
+      # merged into the app header, native frame kept for snap.
+      - name: Apply Stena integrated title bar
+        run: |
+          . ./ci/scripts/common.ps1
+          Invoke-Logged "apply titlebar" {
+            pwsh -NoProfile -File ./ci/titlebar/apply-titlebar.ps1 -SourceRoot .
+          }
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
