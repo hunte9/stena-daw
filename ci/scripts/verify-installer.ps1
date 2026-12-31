@@ -383,6 +383,44 @@ foreach ($base in @($startMenu, $commonStart)) {
 }
 Check "Start Menu shortcut exists" ($smLinks.Count -gt 0) $(if ($smLinks) { "($($smLinks[0].FullName))" } else { "" })
 
+# Icon identity (Andre 31 Dec: taskbar icon did not show). Shortcut must
+# carry an icon location (or inherit the exe icon resource), and the
+# exe must embed an RT_GROUP_ICON resource.
+if ($smLinks.Count -gt 0) {
+    $shell = New-Object -ComObject WScript.Shell
+    $lnk = $shell.CreateShortcut($smLinks[0].FullName)
+    Log "Shortcut target: $($lnk.TargetPath) icon: $($lnk.IconLocation)"
+    Check "Start Menu shortcut icon location set" ([bool]$lnk.IconLocation) "($($lnk.IconLocation))"
+}
+if ($appExe) {
+    $bytes = [IO.File]::ReadAllBytes($appExe.FullName)
+    $peOff = [BitConverter]::ToInt32($bytes, 0x3c)
+    $numSections = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+    $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+    $optOff = $peOff + 24
+    $rsrcRva = [BitConverter]::ToUInt32($bytes, $optOff + 112 + 16)
+    $rsrcOff = 0
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $secOff = $optOff + $optSize + $i * 40
+        $vSize = [BitConverter]::ToUInt32($bytes, $secOff + 8)
+        $vAddr = [BitConverter]::ToUInt32($bytes, $secOff + 12)
+        $rawPtr = [BitConverter]::ToUInt32($bytes, $secOff + 20)
+        if ($rsrcRva -ge $vAddr -and $rsrcRva -lt ($vAddr + $vSize)) {
+            $rsrcOff = $rawPtr + ($rsrcRva - $vAddr)
+        }
+    }
+    $hasGroupIcon = $false
+    if ($rsrcOff -gt 0) {
+        $named = [BitConverter]::ToUInt16($bytes, $rsrcOff + 12)
+        $ids = [BitConverter]::ToUInt16($bytes, $rsrcOff + 14)
+        for ($i = 0; $i -lt ($named + $ids); $i++) {
+            $typeId = [BitConverter]::ToUInt32($bytes, $rsrcOff + 16 + $i * 8)
+            if ($typeId -eq 14) { $hasGroupIcon = $true }
+        }
+    }
+    Check "app exe embeds icon resource (RT_GROUP_ICON)" $hasGroupIcon ""
+}
+
 $desktopLinks = @()
 foreach ($base in @([Environment]::GetFolderPath("Desktop"),
                     (Join-Path $env:PUBLIC "Desktop"))) {
@@ -396,7 +434,7 @@ WarnCheck "Desktop shortcut exists" ($desktopLinks.Count -gt 0) "(may be an opt-
 $entry = Find-UninstallEntry
 Check "uninstall registry entry exists" ($null -ne $entry) $(if ($entry) { "($($entry.DisplayName) $($entry.DisplayVersion))" } else { "" })
 if ($entry) {
-    WarnCheck "uninstall entry has DisplayIcon" ([bool]$entry.DisplayIcon) "($($entry.DisplayIcon))"
+    Check "uninstall entry has DisplayIcon" ([bool]$entry.DisplayIcon) "($($entry.DisplayIcon))"
     Log "UninstallString: $($entry.UninstallString)"
 }
 
