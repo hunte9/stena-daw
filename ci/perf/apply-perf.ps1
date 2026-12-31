@@ -18,8 +18,39 @@
 # 3. Runtime window icon came from upstream-rendered Zrythm PNG/SVG
 #    resources, not the Stena icon embedded in the exe, and no
 #    AppUserModelID was set - taskbar/pinned identity was upstream
-#    or blank. Now: embedded Stena .ico resource + AUMID +
-#    UninstallDisplayIcon.
+#    or blank. First fix (run #30): qrc .ico + process AUMID +
+#    UninstallDisplayIcon. Andre's screenshot still showed a
+#    generic/blank taskbar icon. Deeper diagnosis:
+#    a. The process AUMID (StenaDAW.App) had NO matching shortcut:
+#       CPack's INNOSETUP generator cannot emit the [Icons]
+#       AppUserModelID parameter, so the Start Menu/pinned shortcut
+#       carried no AUMID. Windows treats the running window as a
+#       different identity from the pinned shortcut and does not
+#       use the shortcut/exe icon for its taskbar button.
+#    b. The window icon itself was a lone QIcon(":/stena/*.ico"):
+#       decoding .ico needs the qico imageformat plugin, and
+#       QIcon::isNull() is FALSE for an unloadable file, so the
+#       fallback never fired and Qt set an empty window icon.
+#    c. That qrc was registered on the STATIC qml lib, where the
+#       resource object can be dropped by the linker without
+#       Q_INIT_RESOURCE.
+#    Fix: multi-size PNG window icon (PNG decoding is built into
+#    QtGui, no plugin) registered on the exe target itself,
+#    availableSizes()-checked fallbacks (.ico, then upstream art),
+#    and installer shortcuts created by our own Inno extra script
+#    (files/stena-icons.iss) with AppUserModelID matching the
+#    process. CPACK_PACKAGE_EXECUTABLES / RUN_EXECUTABLES are
+#    removed so CPack does not also emit AUMID-less shortcuts.
+# 4. Native white Windows title bar atop the dark app (Preferences
+#    screenshot): title bar now follows the app theme on every
+#    top-level window (main, Preferences, Stem dialog) via
+#    DWMWA_USE_IMMERSIVE_DARK_MODE + Win11 caption colors, hooked
+#    to AppSettings::themeModeChanged for runtime toggles. Native
+#    drag/snap/close are kept (no frameless custom header).
+# 5. Editor "No clip selected" placeholder overflowed short panels
+#    (fixed-height vertical column, no clipping): overlay
+#    PlaceholderPage.qml is horizontal, centered, auto-scaling and
+#    clipped at any panel size, dark and light.
 #
 # Idempotent; fails loudly and writes nothing when an anchor is
 # missing. Pinned upstream: 68ebc90c9c7ca2482f94b8853a4a8b31d9e74262
@@ -37,12 +68,23 @@ Set-StrictMode -Version Latest
 
 if (-not $FilesDir) { $FilesDir = Join-Path $PSScriptRoot 'files' }
 $root = (Resolve-Path $SourceRoot).Path
-$iconSrc = Join-Path $PSScriptRoot '..\rebrand\assets\stena-daw.ico'
+$assetsDir = Join-Path $PSScriptRoot '..\rebrand\assets'
+# Window-icon artwork: multi-size PNGs extracted from stena-daw.ico
+# (same artwork; PNG needs no qico plugin) plus the .ico itself as
+# fallback. Committed as .b64 beside the binaries; the workflow
+# decode step materializes them before this script runs.
+$iconFiles = @('stena-daw.ico', 'stena-16.png', 'stena-24.png',
+    'stena-32.png', 'stena-48.png', 'stena-64.png', 'stena-128.png',
+    'stena-256.png')
 
 # --- file copies: overlay file -> destination in upstream tree ---
 $copies = @(
     @{ Src = 'waveform_canvas_renderer.cpp'; Dst = 'src/frontends/gui/qquick/waveform_canvas_renderer.cpp' },
-    @{ Src = 'waveform_canvas_renderer.h';   Dst = 'src/frontends/gui/qquick/waveform_canvas_renderer.h' }
+    @{ Src = 'waveform_canvas_renderer.h';   Dst = 'src/frontends/gui/qquick/waveform_canvas_renderer.h' },
+    @{ Src = 'stena-icons.iss';             Dst = 'stena-icons.iss' },
+    # Horizontal auto-scaling/clipping placeholder (Editor "No clip
+    # selected" overflowed short panels); see overlay header.
+    @{ Src = 'PlaceholderPage.qml';         Dst = 'src/frontends/gui/qml/components/basic/PlaceholderPage.qml' }
 )
 
 # --- anchored text patches ---
@@ -86,65 +128,114 @@ $patches = @(
         Marker = 'shobjidl_core.h'
     },
     @{
-        Name = 'app-icon-stena-ico'
+        # Whole-block replacement of the upstream window-icon code.
+        # Multi-size PNGs first (built-in QtGui PNG decoding, no qico
+        # plugin dependency); availableSizes() is the real emptiness
+        # test - QIcon::isNull() stays false for an unloadable file,
+        # which is why the run #30 .ico-only icon silently produced
+        # an empty window icon. Fallbacks: the .ico, then upstream.
+        Name = 'app-icon-stena-png'
         File = 'src/frontends/gui/backend/zrythm_application.cpp'
-        Anchor = '  QIcon app_icon;'
-        Insert = @'
-  // Stena DAW: taskbar/title icon is the Stena .ico (same artwork as
-  // the exe resource), not the upstream-rendered PNG/SVG set below.
-  QIcon app_icon (QStringLiteral (":/stena/stena-daw.ico"));
-  if (!app_icon.isNull ())
+        Anchor = @'
+  // Baked PNG sizes serve the sizes title bars and task bars request; the
+  // SVG covers any other size
+  QIcon app_icon;
+  for (const int size : { 16, 22, 24, 32, 48, 64, 128, 256 })
     {
-      setWindowIcon (app_icon);
+      app_icon.addFile (
+        QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/png/zrythm-%1.png")
+          .arg (size));
     }
-  else
-    {
-      QIcon fallback_icon;
-'@
-        Marker = ':/stena/stena-daw.ico'
-    },
-    @{
-        Name = 'app-icon-fallback-addfile-png'
-        File = 'src/frontends/gui/backend/zrythm_application.cpp'
-        Anchor = '      app_icon.addFile ('
-        Insert = '      fallback_icon.addFile ('
-        Marker = 'fallback_icon.addFile ('
-    },
-    @{
-        Name = 'app-icon-fallback-addfile-svg'
-        File = 'src/frontends/gui/backend/zrythm_application.cpp'
-        Anchor = '  app_icon.addFile (' + "`n" + '    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));'
-        Insert = '  fallback_icon.addFile (' + "`n" + '    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));'
-        Marker = 'fallback_icon.addFile (' + "`n" + '    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));'
-    },
-    @{
-        Name = 'app-icon-fallback-close'
-        File = 'src/frontends/gui/backend/zrythm_application.cpp'
-        # Anchor must include the preceding SVG addFile line: a bare
-        # '  setWindowIcon (app_icon);' also matches inside the
-        # app-icon-stena-ico insert above (run #29 compile failure).
-        Anchor = '    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));' + "`n" + '  setWindowIcon (app_icon);'
-        Insert = @'
+  app_icon.addFile (
     QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));
-      setWindowIcon (fallback_icon);
-    }
+  setWindowIcon (app_icon);
 '@
-        Marker = 'setWindowIcon (fallback_icon);'
+        Insert = @'
+  // Stena DAW taskbar/title icon: multi-size PNGs from our own qrc
+  // (same artwork as the exe RT_GROUP_ICON resource). PNG decoding
+  // is built into QtGui; a lone .ico QIcon silently stays empty
+  // when the qico imageformat plugin is not deployed, and
+  // QIcon::isNull() does not detect that - availableSizes() does.
+  QIcon app_icon;
+  for (const int size : { 16, 24, 32, 48, 64, 128, 256 })
+    {
+      app_icon.addFile (
+        QStringLiteral (":/stena/stena-%1.png").arg (size));
+    }
+  if (app_icon.availableSizes ().isEmpty ())
+    {
+      app_icon.addFile (QStringLiteral (":/stena/stena-daw.ico"));
+    }
+  if (app_icon.availableSizes ().isEmpty ())
+    {
+      for (const int size : { 16, 22, 24, 32, 48, 64, 128, 256 })
+        {
+          app_icon.addFile (
+            QStringLiteral (
+              ":/qt/qml/Zrythm/icons/zrythm-dark/png/zrythm-%1.png")
+              .arg (size));
+        }
+      app_icon.addFile (
+        QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));
+    }
+  setWindowIcon (app_icon);
+'@
+        Marker = ':/stena/stena-%1.png'
     },
     @{
+        # Register the icon qrc on the EXE target, not the static
+        # qml lib: resources in a static library can be dropped by
+        # the linker when nothing references the initializer.
         Name = 'gui-cmake-icon-resource'
         File = 'src/frontends/gui/CMakeLists.txt'
         Anchor = 'qt_add_resources(zrythm_frontends_gui_qml_lib "rendered_window_icons"'
         Insert = @'
-# Stena DAW taskbar/title icon resource (see zrythm_application.cpp)
-qt_add_resources(zrythm_frontends_gui_qml_lib "stena_window_icon"
+# Stena DAW taskbar/title icon resources (see zrythm_application.cpp).
+# On the exe target so the resource object is always linked in.
+qt_add_resources(zrythm "stena_window_icon"
   PREFIX "/stena"
   BASE "${CMAKE_CURRENT_SOURCE_DIR}/resources"
-  FILES "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-daw.ico"
+  FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-daw.ico"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-16.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-24.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-32.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-48.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-64.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-128.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/stena-256.png"
 )
 qt_add_resources(zrythm_frontends_gui_qml_lib "rendered_window_icons"
 '@
         Marker = 'stena_window_icon'
+    },
+    @{
+        # Shortcut AppUserModelID must match the process AUMID set in
+        # main.cpp, or Windows shows the running app under a generic
+        # taskbar icon separate from the pinned shortcut. CPack's
+        # INNOSETUP generator has no AppUserModelID variable, so our
+        # own extra script creates the shortcuts (and the [Run]
+        # entry) and CPack must not emit its AUMID-less ones.
+        # Anchors are the POST-REBRAND lines: apply-rebrand.ps1 runs
+        # before this script in CI.
+        Name = 'innosetup-shortcut-aumid'
+        File = 'CMakeLists.txt'
+        Anchor = 'set(CPACK_PACKAGE_EXECUTABLES "StenaDAW;Stena DAW")'
+        Insert = @'
+# Stena DAW: no CPACK_PACKAGE_EXECUTABLES - CPack would emit Start
+# Menu/desktop shortcuts without AppUserModelID, mismatching the
+# process AUMID (StenaDAW.App, main.cpp) and giving a generic
+# taskbar icon. stena-icons.iss creates them with the AUMID.
+set(CPACK_INNOSETUP_EXTRA_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/stena-icons.iss")
+'@
+        Marker = 'CPACK_INNOSETUP_EXTRA_SCRIPTS'
+    },
+    @{
+        Name = 'innosetup-run-executables-own'
+        File = 'CMakeLists.txt'
+        Anchor = 'set(CPACK_INNOSETUP_RUN_EXECUTABLES "StenaDAW")'
+        Insert = '# Stena DAW: post-install launch is the own [Run] entry in stena-icons.iss (CPACK_INNOSETUP_RUN_EXECUTABLES needs CPACK_PACKAGE_EXECUTABLES).'
+        Marker = 'own [Run] entry in stena-icons.iss'
     },
     @{
         Name = 'innosetup-uninstall-display-icon'
@@ -157,6 +248,144 @@ set(CPACK_INNOSETUP_ICON_FILE "${ZRYTHM_ICO_FILE}")
 set(CPACK_INNOSETUP_SETUP_UninstallDisplayIcon "{app}/bin/StenaDAW.exe")
 '@
         Marker = 'UninstallDisplayIcon'
+    },
+    @{
+        # Native title bar follows the app theme (Andre: dark theme
+        # -> dark title bar, light theme -> light title bar; the
+        # white native bar atop the dark Preferences/Stem dialogs
+        # looked disjointed). DWM attributes keep native drag, snap
+        # and close buttons. Declared directly so windows.h does not
+        # pollute this translation unit.
+        Name = 'titlebar-dwm-decl'
+        File = 'src/frontends/gui/backend/zrythm_application.cpp'
+        Anchor = '#include <QWindow>'
+        Insert = @'
+#include <QWindow>
+
+#if defined(Q_OS_WIN)
+extern "C" __declspec (dllimport) long __stdcall DwmSetWindowAttribute (
+  void * hwnd, unsigned long attribute, const void * value,
+  unsigned long size);
+#  pragma comment(lib, "dwmapi.lib")
+#endif
+'@
+        Marker = 'pragma comment(lib, "dwmapi.lib")'
+    },
+    @{
+        Name = 'titlebar-filter-class'
+        File = 'src/frontends/gui/backend/zrythm_application.cpp'
+        Anchor = @'
+constexpr auto kQuitWaitLimit = std::chrono::seconds{ 30 };
+
+} // namespace
+'@
+        Insert = @'
+constexpr auto kQuitWaitLimit = std::chrono::seconds{ 30 };
+
+#if defined(Q_OS_WIN)
+// Applies the app theme to native Windows title bars of every
+// top-level window (main window, Preferences, Stem dialog, ...):
+// DWMWA_USE_IMMERSIVE_DARK_MODE on/off per ThemeMode, plus the
+// Windows 11 caption/text/border colors matching the theme card
+// surface (ignored with an error return on Windows 10). Re-applies
+// when the theme toggles at runtime and when windows are created.
+class StenaTitleBarFilter : public QObject
+{
+public:
+  explicit StenaTitleBarFilter (
+    utils::AppSettings &settings, QObject * parent)
+      : QObject (parent), settings_ (settings)
+  {
+    connect (
+      &settings_, &utils::AppSettings::themeModeChanged, this,
+      [this] (utils::AppSettings::ThemeMode) { apply_to_all (); });
+  }
+
+  static void apply (QWindow * window, bool dark)
+  {
+    if (window == nullptr || window->parent () != nullptr)
+      {
+        return;
+      }
+    const auto type = window->type ();
+    if (
+      type != Qt::Window && type != Qt::Dialog && type != Qt::Sheet)
+      {
+        return;
+      }
+    const auto hwnd = reinterpret_cast<void *> (window->winId ());
+    if (hwnd == nullptr)
+      {
+        return;
+      }
+    const int immersive_dark = dark ? 1 : 0;
+    DwmSetWindowAttribute (
+      hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &immersive_dark,
+      sizeof (immersive_dark));
+    // COLORREF is 0x00BBGGRR; both caption colors are gray, so the
+    // byte order does not matter here. Dark matches the theme card
+    // color #212121, light matches #EDEDED.
+    const unsigned long caption = dark ? 0x00212121UL : 0x00EDEDEDUL;
+    const unsigned long text = dark ? 0x00FFFFFFUL : 0x00000000UL;
+    DwmSetWindowAttribute (
+      hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof (caption));
+    DwmSetWindowAttribute (
+      hwnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof (text));
+    DwmSetWindowAttribute (
+      hwnd, 34 /* DWMWA_BORDER_COLOR */, &caption, sizeof (caption));
+  }
+
+  void apply_to_all ()
+  {
+    const bool dark =
+      settings_.themeMode () == utils::AppSettings::ThemeMode::Dark;
+    for (QWindow * window : QGuiApplication::topLevelWindows ())
+      {
+        apply (window, dark);
+      }
+  }
+
+protected:
+  bool eventFilter (QObject * watched, QEvent * event) override
+  {
+    if (
+      event->type () == QEvent::Show
+      || event->type () == QEvent::WinIdChange)
+      {
+        if (auto * window = qobject_cast<QWindow *> (watched))
+          {
+            apply (
+              window, settings_.themeMode ()
+                        == utils::AppSettings::ThemeMode::Dark);
+          }
+      }
+    return QObject::eventFilter (watched, event);
+  }
+
+private:
+  utils::AppSettings &settings_;
+};
+#endif
+
+} // namespace
+'@
+        Marker = 'class StenaTitleBarFilter'
+    },
+    @{
+        Name = 'titlebar-install-filter'
+        File = 'src/frontends/gui/backend/zrythm_application.cpp'
+        Anchor = '  apply_command_line (request);'
+        Insert = @'
+  apply_command_line (request);
+#if defined(Q_OS_WIN)
+  // Native title bars follow the app theme (see StenaTitleBarFilter).
+  auto * title_bar_filter = new StenaTitleBarFilter (
+    impl_->application_core_->app_settings (), this);
+  installEventFilter (title_bar_filter);
+  title_bar_filter->apply_to_all ();
+#endif
+'@
+        Marker = 'title_bar_filter->apply_to_all'
     }
 )
 
@@ -168,10 +397,29 @@ foreach ($c in $copies) {
     if (-not (Test-Path $src)) { $failures += "overlay file missing: $src"; continue }
     $planned += "COPY $($c.Src) -> $($c.Dst)"
 }
-if (-not (Test-Path $iconSrc)) {
-    $failures += "Stena icon missing: $iconSrc"
+# Overlay guard: refuse to overwrite a PlaceholderPage whose API
+# moved upstream (the overlay must keep title/description/icon/
+# action/buttonText/tintIcon). Already-overlaid trees pass.
+$placeholderDst = Join-Path $root 'src/frontends/gui/qml/components/basic/PlaceholderPage.qml'
+if (-not (Test-Path $placeholderDst)) {
+    $failures += "PlaceholderPage.qml not found at $placeholderDst - upstream moved it, review the overlay."
 } else {
-    $planned += 'COPY ci/rebrand/assets/stena-daw.ico -> src/frontends/gui/resources/stena-daw.ico'
+    $placeholderText = [IO.File]::ReadAllText($placeholderDst)
+    foreach ($apiMarker in @('property alias title', 'property alias description',
+            'property alias icon', 'property alias action',
+            'property alias buttonText', 'property bool tintIcon')) {
+        if (-not $placeholderText.Contains($apiMarker)) {
+            $failures += "PlaceholderPage.qml API marker missing: '$apiMarker' - upstream changed, review ci/perf/files/PlaceholderPage.qml before shipping."
+        }
+    }
+}
+foreach ($iconFile in $iconFiles) {
+    $iconPath = Join-Path $assetsDir $iconFile
+    if (-not (Test-Path $iconPath)) {
+        $failures += "Stena icon file missing: $iconPath (workflow .b64 decode step must run first)"
+    } else {
+        $planned += "COPY ci/rebrand/assets/$iconFile -> src/frontends/gui/resources/$iconFile"
+    }
 }
 
 $texts = @{}
@@ -217,7 +465,10 @@ foreach ($c in $copies) {
     $dst = Join-Path $root $c.Dst
     Copy-Item (Join-Path $FilesDir $c.Src) $dst -Force
 }
-Copy-Item $iconSrc (Join-Path $root 'src/frontends/gui/resources/stena-daw.ico') -Force
+foreach ($iconFile in $iconFiles) {
+    Copy-Item (Join-Path $assetsDir $iconFile) `
+        (Join-Path $root "src/frontends/gui/resources/$iconFile") -Force
+}
 foreach ($path in $texts.Keys) {
     [IO.File]::WriteAllText($path, $texts[$path])
 }
