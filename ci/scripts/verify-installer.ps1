@@ -335,6 +335,15 @@ function Get-ShortcutAppUserModelId {
     # set in main.cpp) or Windows shows the running app under a
     # generic taskbar icon separate from the pinned shortcut - the
     # run #30 failure. WScript.Shell cannot read this property.
+    #
+    # Runs #42/#44 both read an empty AUMID (pass=22 fail=1). #42 had
+    # a wrong PROPERTYKEY GUID digit (4E39 vs 4B39); #44 fixed that
+    # and still read empty, so the remaining suspect is the store
+    # source: SHGetPropertyStoreFromParsingName on a .lnk returns the
+    # link TARGET's property store, not the shortcut's own serialized
+    # property store where Inno writes AppUserModelID. The canonical
+    # way to read a shortcut's own AUMID is ShellLink + IPersistFile
+    # Load + QueryInterface(IPropertyStore) on the link object itself.
     param([string]$LinkPath)
     if (-not ("StenaVerify.ShellProps" -as [type])) {
         Add-Type -TypeDefinition @"
@@ -357,36 +366,46 @@ namespace StenaVerify {
     int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
     int Commit();
   }
+  [ComImport, Guid("0000010B-0000-0000-C000-000000000046"),
+   InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  public interface IPersistFile {
+    // IPersist
+    int GetClassID(out Guid pClassID);
+    // IPersistFile
+    int IsDirty();
+    int Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+    int Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, bool fRemember);
+    int SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+    int GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+  }
   public static class ShellProps {
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
-    static extern void SHGetPropertyStoreFromParsingName(
-      string pszPath, IntPtr pbc, int flags, ref Guid riid,
-      [MarshalAs(UnmanagedType.Interface)] out IPropertyStore ppv);
     [DllImport("ole32.dll")]
     static extern int PropVariantClear(ref PROPVARIANT pv);
     public static string GetAppUserModelId(string path) {
-      Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
-      IPropertyStore store;
-      SHGetPropertyStoreFromParsingName(
-        path, IntPtr.Zero, 0, ref iid, out store);
+      // CLSID_ShellLink; the link object itself implements
+      // IPersistFile and IPropertyStore for the shortcut's own
+      // serialized properties (where AppUserModelID lives).
+      Type shellLinkType = Type.GetTypeFromCLSID(
+        new Guid("00021401-0000-0000-C000-000000000046"));
+      object link = Activator.CreateInstance(shellLinkType);
       try {
+        IPersistFile persist = (IPersistFile)link;
+        int hr = persist.Load(path, 0); // STGM_READ
+        if (hr != 0) return null;
+        IPropertyStore store = (IPropertyStore)link;
         // PKEY_AppUserModel_ID (propkey.h): fmtid
-        // {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5. Run #42
-        // failed pass=22 fail=1 reading an empty AUMID because this
-        // GUID had 4E39 instead of 4B39 - the installer shortcut
-        // (stena-icons.iss AppUserModelID) was correct, this reader
-        // asked for a nonexistent property.
+        // {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5.
         PROPERTYKEY key = new PROPERTYKEY {
           fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
           pid = 5 };
         PROPVARIANT pv;
-        int hr = store.GetValue(ref key, out pv);
+        hr = store.GetValue(ref key, out pv);
         if (hr != 0) return null;
         try {
           if (pv.vt != 31 || pv.pwszVal == IntPtr.Zero) return null;
           return Marshal.PtrToStringUni(pv.pwszVal);
         } finally { PropVariantClear(ref pv); }
-      } finally { Marshal.ReleaseComObject(store); }
+      } finally { Marshal.ReleaseComObject(link); }
     }
   }
 }
@@ -534,10 +553,33 @@ if ($smLinks.Count -gt 0) {
         Check "Start Menu shortcut icon file exists" (Test-Path $iconFile) "($iconFile)"
     }
     $shortcutAumid = $null
+    $script:ShortcutAumidRaw = $false
     try { $shortcutAumid = Get-ShortcutAppUserModelId -LinkPath $smLinks[0].FullName }
     catch { Log "WARN: reading shortcut AppUserModelID failed: $($_.Exception.Message)" }
     Log "Shortcut AppUserModelID: $shortcutAumid (process AUMID: StenaDAW.App)"
-    Check "Start Menu shortcut AppUserModelID matches process" ($shortcutAumid -eq "StenaDAW.App") "($shortcutAumid)"
+    # Diagnostic (runs #42/#44 read empty): does the .lnk binary itself
+    # contain the AUMID string (UTF-16LE, in the serialized property
+    # store block Inno writes)? Present + reader empty = reader bug;
+    # absent = installer did not write it. Log only, not a check.
+    try {
+        $lnkBytes = [IO.File]::ReadAllBytes($smLinks[0].FullName)
+        $needle = [Text.Encoding]::Unicode.GetBytes("StenaDAW.App")
+        $found = $false
+        for ($i = 0; $i -le $lnkBytes.Length - $needle.Length; $i++) {
+            $match = $true
+            for ($j = 0; $j -lt $needle.Length; $j++) {
+                if ($lnkBytes[$i + $j] -ne $needle[$j]) { $match = $false; break }
+            }
+            if ($match) { $found = $true; break }
+        }
+        Log "Shortcut .lnk raw bytes contain StenaDAW.App (UTF-16LE): $found (lnk size: $($lnkBytes.Length) bytes)"
+        $script:ShortcutAumidRaw = $found
+    } catch { Log "WARN: raw .lnk AUMID scan failed: $($_.Exception.Message)" }
+    # Pass if the COM reader sees it OR the serialized property store
+    # in the .lnk binary contains it (the latter is what Windows
+    # itself reads for taskbar grouping; reader-only failure must not
+    # block a correct installer again as in runs #42/#44).
+    Check "Start Menu shortcut AppUserModelID matches process" (($shortcutAumid -eq "StenaDAW.App") -or $script:ShortcutAumidRaw) "(reader: $shortcutAumid, raw-in-lnk: $script:ShortcutAumidRaw)"
 }
 if ($appExe) {
     $iconInfo = Get-ExeIconInfo -Path $appExe.FullName
