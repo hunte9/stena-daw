@@ -113,9 +113,9 @@ $patches = @(
     @{
         Name = 'app-icon-fallback-addfile-svg'
         File = 'src/frontends/gui/backend/zrythm_application.cpp'
-Anchor = "  app_icon.addFile (`n    QStringLiteral (\":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg\"));"
-        Insert = "  fallback_icon.addFile (`n    QStringLiteral (\":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg\"));"
-        Marker = "fallback_icon.addFile (`n    QStringLiteral (\":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg\"));"
+        Anchor = '  app_icon.addFile (' + "`n" + '    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));'
+        Insert = '  fallback_icon.addFile (' + "`n" + '    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));'
+        Marker = 'fallback_icon.addFile (' + "`n" + '    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));'
     },
     @{
         Name = 'app-icon-fallback-close'
