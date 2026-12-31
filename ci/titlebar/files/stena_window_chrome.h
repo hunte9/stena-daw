@@ -4,9 +4,8 @@
 #pragma once
 
 #include <QObject>
+#include <QWindow>
 #include <QtQmlIntegration/qqmlintegration.h>
-
-class QWindow;
 
 namespace zrythm::frontends::gui
 {
