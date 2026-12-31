@@ -61,10 +61,11 @@ function Log {
     Write-Host $line
     Add-Content -Path $LogPath -Value $line -Encoding UTF8
 }
+$script:FailedChecks = @()
 function Check {
     param([string]$Name, [bool]$Ok, [string]$Detail = "")
     if ($Ok) { $script:Pass++; Log "PASS: $Name $Detail" }
-    else { $script:Fail++; Log "FAIL: $Name $Detail" }
+    else { $script:Fail++; $script:FailedChecks += "$Name $Detail"; Log "FAIL: $Name $Detail" }
 }
 function WarnCheck {
     param([string]$Name, [bool]$Ok, [string]$Detail = "")
@@ -369,8 +370,14 @@ namespace StenaVerify {
       SHGetPropertyStoreFromParsingName(
         path, IntPtr.Zero, 0, ref iid, out store);
       try {
+        // PKEY_AppUserModel_ID (propkey.h): fmtid
+        // {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5. Run #42
+        // failed pass=22 fail=1 reading an empty AUMID because this
+        // GUID had 4E39 instead of 4B39 - the installer shortcut
+        // (stena-icons.iss AppUserModelID) was correct, this reader
+        // asked for a nonexistent property.
         PROPERTYKEY key = new PROPERTYKEY {
-          fmtid = new Guid("9F4C2855-9F79-4E39-A8D0-E1D42DE1D5F3"),
+          fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
           pid = 5 };
         PROPVARIANT pv;
         int hr = store.GetValue(ref key, out pv);
@@ -507,6 +514,7 @@ foreach ($base in @($startMenu, $commonStart)) {
             Where-Object { $_.Name -match "Stena|Zrythm" }
     }
 }
+$smLinks = @($smLinks | Sort-Object { if ($_.Name -eq "Stena DAW.lnk") { 0 } else { 1 } })
 Check "Start Menu shortcut exists" ($smLinks.Count -gt 0) $(if ($smLinks) { "($($smLinks[0].FullName))" } else { "" })
 
 # Icon identity (Andre 31 Dec: taskbar icon generic/blank in run #30
@@ -626,6 +634,7 @@ if ($uninstaller -and -not $KeepInstalled) {
 
 Log ""
 Log "Summary: pass=$script:Pass fail=$script:Fail warn=$script:Warn"
+foreach ($fc in $script:FailedChecks) { Log "FAILED CHECK: $fc" }
 Log "NOT proven here (Andre's PC only): SmartScreen, taskbar pin/icon cache,"
 Log "Waves/WaveShell enumeration, WASAPI audio, auto-update end-to-end."
 if ($script:Fail -gt 0) { Log "VERIFY_INSTALLER: FAILED"; exit 1 }
