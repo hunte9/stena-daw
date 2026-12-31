@@ -645,6 +645,36 @@ if ($entry) {
 $appLog = Join-Path $env:LOCALAPPDATA "StenaDAW\logs\install.log"
 WarnCheck "app install.log written" (Test-Path $appLog) "($appLog; spec 04 feature, may not exist yet)"
 
+# ---- Smoke launch: the installed app must actually open ---------------------
+# Run #45 passed every install check yet did not open on Andre's PC:
+# verify never launched the app. Launch it headless-safe (dummy
+# engine, private user-data dir, new project so the ProjectWindow +
+# integrated title bar are created too) and require a clean
+# self-quit. --quit-after-startup exits 5 s after startup, status 1
+# if the project could not be created/loaded or startup stalls.
+if ($appExe) {
+    $smokeRoot = Join-Path $env:TEMP "StenaDAW Verify Smoke"
+    $smokeProject = Join-Path $smokeRoot "projects"
+    $smokeData = Join-Path $smokeRoot "userdata"
+    foreach ($d in @($smokeProject, $smokeData)) {
+        if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    }
+    $smokeCode = Invoke-WithTimeout -Exe $appExe.FullName `
+        -ArgList @("--dummy", "--quit-after-startup", "--new-project", $smokeProject, "--user-data-dir", $smokeData) `
+        -Label "app smoke launch" -TimeoutSec 180
+    Check "app launches and quits cleanly (smoke)" ($smokeCode -eq 0) "(exit $smokeCode)"
+    # App log lives in the private cache dir: <userdata>\cache\log_*
+    $smokeLogs = @(Get-ChildItem -Path (Join-Path $smokeData "cache") -Filter "log_*" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending)
+    if ($smokeLogs.Count -gt 0) {
+        Log "Smoke app log: $($smokeLogs[0].FullName)"
+        Get-Content $smokeLogs[0].FullName -Tail 60 -ErrorAction SilentlyContinue |
+            ForEach-Object { Log "  app: $_" }
+    } else {
+        Log "Smoke app log: none found under $smokeData\cache"
+    }
+}
+
 # ---- Silent uninstall ---------------------------------------------------------
 $uninstaller = Get-ChildItem -Path $InstallDir -Filter "unins*.exe" -ErrorAction SilentlyContinue |
     Select-Object -First 1
