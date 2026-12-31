@@ -120,8 +120,12 @@ $patches = @(
     @{
         Name = 'app-icon-fallback-close'
         File = 'src/frontends/gui/backend/zrythm_application.cpp'
-        Anchor = '  setWindowIcon (app_icon);'
+        # Anchor must include the preceding SVG addFile line: a bare
+        # '  setWindowIcon (app_icon);' also matches inside the
+        # app-icon-stena-ico insert above (run #29 compile failure).
+        Anchor = '    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));' + "`n" + '  setWindowIcon (app_icon);'
         Insert = @'
+    QStringLiteral (":/qt/qml/Zrythm/icons/zrythm-dark/zrythm.svg"));
       setWindowIcon (fallback_icon);
     }
 '@
